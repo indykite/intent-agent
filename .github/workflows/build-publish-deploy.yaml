@@ -45,13 +45,13 @@ jobs:
     if: github.event_name == 'release'
     steps:
       - name: actions/checkout
-        uses: indykite/.github/.github/actions/git-checkout@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/git-checkout@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
 
       - name: Install uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2 - https://github.com/astral-sh/setup-uv/releases
 
       - name: Build project using composite action
-        uses: indykite/.github/.github/actions/python-build@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/python-build@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
         id: build_python
         with:
           codecov-token: ${{ secrets.CODECOV_TOKEN }}
@@ -84,7 +84,7 @@ jobs:
       PYTHONUNBUFFERED: 1
     steps:
       - name: actions/checkout
-        uses: indykite/.github/.github/actions/git-checkout@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/git-checkout@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
 
       - name: Extract version name
         id: extract-version
@@ -143,7 +143,7 @@ jobs:
       image-tag: ${{ needs.version.outputs.image-tag }}
     steps:
       - name: Check out repo
-        uses: indykite/.github/.github/actions/git-checkout@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/git-checkout@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
 
       - name: Determine target registries
         id: registries
@@ -182,7 +182,7 @@ jobs:
             type=raw,value=${{ needs.version.outputs.image-tag }},enable=${{ needs.version.outputs.image-tag != '' }}
 
       - name: Setup Docker
-        uses: indykite/.github/.github/actions/docker-setup@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/docker-setup@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
         with:
           workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_MGMT }}
           gcp-service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
@@ -215,7 +215,7 @@ jobs:
     if: ${{ !cancelled() && needs.version.result == 'success' }}
     steps:
       - name: actions/checkout
-        uses: indykite/.github/.github/actions/git-checkout@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/git-checkout@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
 
       # chart/Chart.yaml's appVersion is release-please-managed and only correct for an actual
       # release - a PR/master package still carries the base release appVersion at this point.
@@ -248,13 +248,13 @@ jobs:
       - name: Install Helm
         uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
-          version: v4.3.2 # renovate: datasource=github-releases,depName=helm/helm
+          version: v4.3.3 # renovate: datasource=github-releases,depName=helm/helm
 
       - name: Resolve chart dependencies
         run: helm dependency build chart/
 
       - name: Publish chart
-        uses: indykite/.github/.github/actions/chart-publish@7c61479212619f99e9137e71affc0d151ea6f2fa # master
+        uses: indykite/.github/.github/actions/chart-publish@ae4ebd6b26e898ca819ba331c7d055a3a22a3559 # master
         with:
           workload-identity-provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER_MGMT }}
           gcp-service-account: ${{ secrets.GCP_SERVICE_ACCOUNT }}

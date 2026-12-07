@@ -2,7 +2,7 @@
 # https://sourcery.ai/blog/python-docker/
 # https://fastapi.tiangolo.com/deployment/docker/#dockerfile
 # Supports multi-arch
-FROM python:3.13-trixie@sha256:f25cbd3f7c73c28bdcab476c93c93a2ec90970a8f5b8a7810533654207822390 AS python-deps
+FROM python:3.13-trixie@sha256:80f8a540be36b8fb1251fea043e42ce01539c45232e5d7b032d79f9b0dcb3efc AS python-deps
 
 # Setup env
 ENV LANG=C.UTF-8 \
@@ -25,7 +25,7 @@ COPY indykite ./indykite
 
 #
 ### Production image
-FROM gcr.io/distroless/python3-debian13@sha256:7fa0d47901299aa0017c9ef24b8306f72567889977242dce2316b5cb81a06a1f AS runtime
+FROM gcr.io/distroless/python3-debian13@sha256:60f43344eca65b633376f99f3113aed332f18d2413c86338c0e5c05ae24a852b AS runtime
 
 # Setup env
 ENV LANG=C.UTF-8 \
