@@ -160,7 +160,7 @@ redis:
   # renovate: datasource=docker depName=bitnami/redis
   image:
     tag: latest
-    digest: "sha256:f4797b37502e6db910d3653368fcfadc171ef605586917774de125ddd05b3e62"
+    digest: "sha256:13874a0f153d1c0b36e9ddd14dfdb4d9828cf5d0d9d62fc7c3ba659928dc3058"
   master:
     persistence:
       enabled: false
