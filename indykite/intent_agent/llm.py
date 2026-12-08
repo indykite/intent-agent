@@ -8,17 +8,22 @@ from dataclasses import dataclass
 from typing import Any
 
 from langchain_core.language_models import BaseChatModel
-from langchain_core.messages import BaseMessage
-from langchain_core.runnables import Runnable
+from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.runnables import Runnable, RunnableLambda
 from langchain_core.tools import StructuredTool
 from langchain_google_genai import ChatGoogleGenerativeAI
+from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
+from ollama import ResponseError as OllamaResponseError
 from openai import APITimeoutError, OpenAIError
 
 from indykite.intent_agent.config import OPENAI_RESPONSE_FORMAT_NAME, LlmProvider, Settings
 from indykite.intent_agent.errors import LlmProviderError
 
 type _BoundModel = Runnable[Any, BaseMessage]
+
+# The tool agent.py builds to deliver a skill's instructions and the data schema.
+_SKILL_ACTIVATION_TOOL = "activate_skill"
 
 
 @dataclass(frozen=True)
@@ -28,7 +33,8 @@ class _Provider:
     build: Callable[[Settings], BaseChatModel]
     bind: Callable[[BaseChatModel, Sequence[StructuredTool], dict[str, Any]], _BoundModel]
     timeout_errors: tuple[type[Exception], ...] = ()
-    # Errors whose message must not leave the service: OpenAI's quotes part of the API key.
+    # Errors whose message must not leave the service: OpenAI's quotes part of the API key,
+    # Ollama's is whatever its server answered.
     redacted_errors: tuple[type[Exception], ...] = ()
 
 
@@ -61,11 +67,54 @@ def _bind_openai(llm: BaseChatModel, tools: Sequence[StructuredTool], response_s
     return llm.bind_tools(tools, strict=True, response_format=response_format)
 
 
+def _build_ollama(settings: Settings) -> BaseChatModel:
+    # The server is not contacted until the first call: the model isn't validated at startup.
+    # No client timeout or retries: LLM_TIMEOUT_SECONDS bounds the call (its 3 s default is far
+    # too short for a local model, so it has to be raised).
+    return ChatOllama(
+        model=settings.ollama_model,
+        base_url=str(settings.ollama_base_url) if settings.ollama_base_url else None,
+        num_ctx=settings.ollama_num_ctx,
+        temperature=0,
+    )
+
+
+def _skill_delivered(messages: Sequence[BaseMessage]) -> bool:
+    """Whether a call to the skill activation tool has been answered in `messages`."""
+    activations = {
+        call["id"]
+        for message in messages
+        if isinstance(message, AIMessage)
+        for call in message.tool_calls
+        if call["name"] == _SKILL_ACTIVATION_TOOL
+    }
+    return any(isinstance(message, ToolMessage) and message.tool_call_id in activations for message in messages)
+
+
+def _bind_ollama(llm: BaseChatModel, tools: Sequence[StructuredTool], response_schema: dict[str, Any]) -> _BoundModel:
+    # Ollama applies a response format from the first token, which leaves the model no way to emit a
+    # tool call: bound from the start, the skill would never be activated. So the schema is bound
+    # only once the skill has been delivered, or when the model declines to call a tool - every
+    # final answer is then schema-shaped, as with Gemini, whatever the model does before.
+    can_call_tools = llm.bind_tools(tools)
+    answers_in_schema = llm.bind_tools(tools, format=response_schema)
+
+    async def route(messages: list[BaseMessage]) -> BaseMessage:
+        if not _skill_delivered(messages):
+            response = await can_call_tools.ainvoke(messages)
+            if getattr(response, "tool_calls", None):
+                return response
+        return await answers_in_schema.ainvoke(messages)
+
+    return RunnableLambda(route)
+
+
 _PROVIDERS: dict[LlmProvider, _Provider] = {
     "gemini": _Provider(build=_build_gemini, bind=_bind_gemini),
     "openai": _Provider(
         build=_build_openai, bind=_bind_openai, timeout_errors=(APITimeoutError,), redacted_errors=(OpenAIError,)
     ),
+    "ollama": _Provider(build=_build_ollama, bind=_bind_ollama, redacted_errors=(OllamaResponseError,)),
 }
 
 

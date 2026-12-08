@@ -494,3 +494,59 @@ def test_api_key_auth_rejects_blank_key(monkeypatch):
     monkeypatch.setenv("AUDIT_HTTP_API_KEY", "   ")
     with pytest.raises(ValidationError, match="api-key auth requires AUDIT_HTTP_API_KEY"):
         Settings(_env_file=None)
+
+
+def _set_ollama_env(monkeypatch):
+    """Switch the baseline to the Ollama provider, with no Gemini key."""
+    _set_baseline_env(monkeypatch)
+    monkeypatch.delenv("GEMINI_API_KEY")
+    monkeypatch.setenv("LLM_PROVIDER", "ollama")
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:latest")
+
+
+def test_ollama_provider_needs_no_api_key(monkeypatch):
+    _set_ollama_env(monkeypatch)
+
+    settings = Settings(_env_file=None)
+
+    assert (settings.llm_provider, settings.llm_model) == ("ollama", "qwen3:latest")
+    assert (settings.ollama_base_url, settings.ollama_num_ctx) == (None, None)
+
+
+def test_ollama_settings_are_read(monkeypatch):
+    _set_ollama_env(monkeypatch)
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+
+    settings = Settings(_env_file=None)
+
+    assert str(settings.ollama_base_url) == "http://host.docker.internal:11434/"
+    assert settings.ollama_num_ctx == 16384  # noqa: PLR2004 - the value set above
+
+
+def test_gemini_provider_ignores_the_ollama_settings(monkeypatch):
+    _set_baseline_env(monkeypatch)
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen3:latest")
+
+    assert Settings(_env_file=None).llm_model == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.parametrize(
+    ("env_var", "value", "message"),
+    [
+        pytest.param("OLLAMA_MODEL", None, "OLLAMA_MODEL is required when LLM_PROVIDER is 'ollama'", id="no_model"),
+        pytest.param("OLLAMA_MODEL", "   ", "ollama_model", id="blank_model"),
+        pytest.param("OLLAMA_BASE_URL", "not-a-url", "ollama_base_url", id="malformed_base_url"),
+        pytest.param("OLLAMA_BASE_URL", "ftp://ollama.example.com", "ollama_base_url", id="non_http_base_url"),
+        pytest.param("OLLAMA_NUM_CTX", "0", "ollama_num_ctx", id="zero_num_ctx"),
+        pytest.param("OLLAMA_NUM_CTX", "large", "ollama_num_ctx", id="non_numeric_num_ctx"),
+    ],
+)
+def test_rejects_invalid_ollama_setting(monkeypatch, env_var, value, message):
+    _set_ollama_env(monkeypatch)
+    if value is None:
+        monkeypatch.delenv(env_var)
+    else:
+        monkeypatch.setenv(env_var, value)
+    with pytest.raises(ValidationError, match=message):
+        Settings(_env_file=None)

@@ -21,7 +21,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _Port = Annotated[int, Field(ge=1, le=65535)]
 _LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-LlmProvider = Literal["gemini", "openai"]
+LlmProvider = Literal["gemini", "openai", "ollama"]
 # The name OpenAI requires on a JSON-schema response format. The model sees it: not a setting.
 OPENAI_RESPONSE_FORMAT_NAME = "intent_extraction"
 _AuditDelivery = Literal["file", "webhook"]
@@ -60,6 +60,13 @@ class Settings(BaseSettings):
     openai_model: str | None = Field(min_length=1, default=None)
     # An OpenAI-compatible endpoint (a proxy or gateway) to call instead of api.openai.com.
     openai_base_url: HttpUrl | None = None
+    # Required when LLM_PROVIDER is `ollama`; the model has no default. Ollama needs no API key.
+    ollama_model: str | None = Field(min_length=1, default=None)
+    # The Ollama server to call; unset leaves the client's own default (OLLAMA_HOST, else localhost:11434).
+    ollama_base_url: HttpUrl | None = None
+    # Context window in tokens; unset leaves the server's default. A server that defaults to a small
+    # window (4096 on older ones) silently drops the start of a prompt this long.
+    ollama_num_ctx: PositiveInt | None = None
     # Bounds concurrent schema/policy fetches, not request concurrency.
     fetch_executor_max_workers: PositiveInt = 8
     tool_call_max_iterations: PositiveInt = 5
@@ -127,20 +134,26 @@ class Settings(BaseSettings):
 
     @property
     def llm_model(self) -> str:
-        """The configured LLM_PROVIDER's model, read from that provider's own setting (GEMINI_MODEL, OPENAI_MODEL).
+        """The configured LLM_PROVIDER's model, read from that provider's own setting.
 
-        Derived, not a setting: there is no LLM_MODEL variable.
+        That is GEMINI_MODEL, OPENAI_MODEL or OLLAMA_MODEL. Derived, not a setting: there is no LLM_MODEL variable.
         """
-        models: dict[LlmProvider, str] = {"gemini": self.gemini_model, "openai": self.openai_model or ""}
+        models: dict[LlmProvider, str] = {
+            "gemini": self.gemini_model,
+            "openai": self.openai_model or "",
+            "ollama": self.ollama_model or "",
+        }
         return models[self.llm_provider]
 
     @model_validator(mode="after")
     def _require_llm_provider_api_key(self) -> "Settings":
-        """Reject an LLM_PROVIDER whose own API key is missing or blank."""
+        """Reject an LLM_PROVIDER whose own API key is missing or blank (Ollama has none)."""
         api_keys: dict[LlmProvider, tuple[str, SecretStr | None]] = {
             "gemini": ("GEMINI_API_KEY", self.gemini_api_key),
             "openai": ("OPENAI_API_KEY", self.openai_api_key),
         }
+        if self.llm_provider not in api_keys:
+            return self
         env_var, api_key = api_keys[self.llm_provider]
         # SecretStr isn't stripped by str_strip_whitespace, so catch a whitespace-only key here.
         if api_key is None or not api_key.get_secret_value().strip():
@@ -153,6 +166,14 @@ class Settings(BaseSettings):
         """Reject LLM_PROVIDER=openai with no OPENAI_MODEL - there is no default to fall back to."""
         if self.llm_provider == "openai" and self.openai_model is None:
             message = "OPENAI_MODEL is required when LLM_PROVIDER is 'openai'"
+            raise ValueError(message)
+        return self
+
+    @model_validator(mode="after")
+    def _require_ollama_model(self) -> "Settings":
+        """Reject LLM_PROVIDER=ollama with no OLLAMA_MODEL - there is no default to fall back to."""
+        if self.llm_provider == "ollama" and self.ollama_model is None:
+            message = "OLLAMA_MODEL is required when LLM_PROVIDER is 'ollama'"
             raise ValueError(message)
         return self
 

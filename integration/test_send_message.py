@@ -2,9 +2,11 @@ import json
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import httpx2
 import pytest
 from langchain_core.messages import AIMessage
+from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
 from starlette.status import HTTP_200_OK
 from starlette.testclient import TestClient
@@ -282,3 +284,91 @@ def test_openai_failure_is_reported_as_it_is_not_retried_into_a_timeout(monkeypa
     record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
     assert (record["outcome"], record["llm_provider"]) == ("error", "openai")
     assert record["message"] == "LlmProviderError: openai call failed: OpenAIRateLimitError (status 429)"
+
+
+_OLLAMA_ENV = {"LLM_PROVIDER": "ollama", "OLLAMA_MODEL": "test-model"}
+
+
+def _ollama_chat(message: dict[str, Any]) -> httpx.Response:
+    """An Ollama /api/chat answer: the newline-delimited JSON stream, here a single final chunk."""
+    chunk = {
+        "model": "test-model",
+        "created_at": "2026-01-01T00:00:00Z",
+        "message": {"role": "assistant", **message},
+        "done": True,
+        "done_reason": "stop",
+    }
+    return httpx.Response(HTTP_200_OK, content=json.dumps(chunk) + "\n")
+
+
+def test_ollama_send_message_end_to_end(monkeypatch, mocker, tmp_path):
+    """With LLM_PROVIDER=ollama, a SendMessage through the real Ollama client (HTTP faked) returns the bound intent."""
+    clients = _prepare(monkeypatch, mocker, tmp_path, **_OLLAMA_ENV)
+    requests: list[httpx.Request] = []
+    answers = iter(
+        [
+            _ollama_chat(
+                {
+                    "content": "",
+                    "tool_calls": [{"function": {"name": "activate_skill", "arguments": {"name": "extract-intent"}}}],
+                }
+            ),
+            _ollama_chat({"content": _OPENAI_ANSWER}),
+        ]
+    )
+
+    def ollama_api(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return next(answers)
+
+    llm = ChatOllama(model="test-model", temperature=0, client_kwargs={"transport": httpx.MockTransport(ollama_api)})
+    app, _agent = build_app(Settings(_env_file=None), llm=llm, **clients)
+
+    response = _send_buy_prompt(app)
+
+    task = response.json()["result"]["task"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert json.loads(task["artifacts"][0]["parts"][0]["text"])["evaluations"] == [
+        {
+            "action": {"name": "buy"},
+            "resource": {"type": "Stock", "id": "AAPL"},
+            "context": {"parameters": {"amount": 50}},
+            "subject": {"type": "Customer", "id": "test-subject"},
+        }
+    ]
+    assert [request.url.path for request in requests] == ["/api/chat", "/api/chat"]
+    first, second = (json.loads(request.content) for request in requests)
+    # Ollama applies a response format from the first token, so it is withheld until the skill is in:
+    # with it, the model could not have called the tool.
+    assert "format" not in first
+    assert list(second["format"]["properties"])[:2] == ["attack", "second_subject"]
+    assert [tool["function"]["name"] for tool in first["tools"]] == [
+        tool["function"]["name"] for tool in second["tools"]
+    ]
+    assert first["options"]["temperature"] == 0
+    # The skill body went back to the model as the tool's result.
+    assert any(message["role"] == "tool" for message in second["messages"])
+
+    record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
+    assert (record["outcome"], record["llm_provider"], record["llm_model"]) == ("success", "ollama", "test-model")
+
+
+def test_ollama_failure_is_reported_without_the_servers_text(monkeypatch, mocker, tmp_path):
+    """A 404 from Ollama (model not pulled), through the client the service builds itself: its status, not its text."""
+    clients = _prepare(monkeypatch, mocker, tmp_path, **_OLLAMA_ENV)
+    requests: list[httpx.Request] = []
+
+    async def model_not_found(_transport, request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(404, json={"error": "model 'test-model' not found, internal-host:11434"})
+
+    mocker.patch.object(httpx.AsyncHTTPTransport, "handle_async_request", model_not_found)
+    app, _agent = build_app(Settings(_env_file=None), **clients)
+
+    response = _send_buy_prompt(app)
+
+    assert len(requests) == 1
+    assert response.json()["error"]["message"] == "ollama call failed: ResponseError (status 404)"
+    record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
+    assert (record["outcome"], record["llm_provider"]) == ("error", "ollama")
+    assert record["message"] == "LlmProviderError: ollama call failed: ResponseError (status 404)"

@@ -42,6 +42,11 @@ provider shows up on the p95 latency gate as the time it took, not on correctnes
 did not respond in time". Exit status is `0` when every gate passes, `1` on a gate failure, `2`
 for a usage or fixture error.
 
+The suite measures whichever `LLM_PROVIDER` is set. With `LLM_PROVIDER=ollama` and `OLLAMA_MODEL=<name>`
+it needs no API key, and runs against a local model; the 20 s / 60 s timeouts are still too short for
+one, so pass `--llm-timeout` and `--request-timeout` generously (a local model can take tens of seconds
+per call) and expect the p95 latency gate to fail unless `--max-p95-latency` is raised.
+
 **Gates** (all required, `evals/scoring.py`):
 
 | Gate                 | Requirement                                                                      |
