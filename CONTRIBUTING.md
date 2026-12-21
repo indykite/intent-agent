@@ -131,7 +131,9 @@ Although python execution is done through `uv`, all commands are defined in the 
 `.env.example` leaves several settings blank that `Settings` requires at startup - set
 `GEMINI_API_KEY`, `INDYKITE_BASE_URL`, `IK_APP_AGENT_KEY`, `INTROSPECT_URL`,
 `INTROSPECT_CLIENT_ID` and `INTROSPECT_CLIENT_SECRET` before starting (the service refuses to
-start with any of them blank; the [README](./README.md#configuration) explains each one).
+start with any of them blank; the [README](./README.md#configuration) explains each one). With
+`TOKEN_VALIDATION_TYPE=offline` set `TOKEN_ISSUER` in place of the three `INTROSPECT_*` settings
+(see [Token validation](./README.md#token-validation)).
 
 For a purely local run, `INTROSPECT_URL` can point at the bundled mock introspection service, which
 accepts any non-empty token. `make start_app` and `make start_mock_introspect_service` both run in

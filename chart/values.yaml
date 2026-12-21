@@ -65,6 +65,16 @@ app:
     name: ""
     key: ""
 
+  # "introspection" (RFC 7662, the introspect* values required) or "offline" (JWT verified against
+  # the IdP's keys; tokenIssuer required, introspect* values cleared or all set for non-JWTs).
+  tokenValidationType: "introspection" # TOKEN_VALIDATION_TYPE
+  # Offline only. Must equal the tokens' `iss` exactly - Auth0's ends with a slash.
+  tokenIssuer: "" # TOKEN_ISSUER
+  # Offline only, at most one of the two: the key set URL (else the issuer's discovery document
+  # names it), or the provider's public keys as a JSON array of JWKs (then nothing is fetched).
+  tokenValidationJwksUri: "" # TOKEN_VALIDATION_JWKS_URI
+  tokenValidationKeys: "" # TOKEN_VALIDATION_KEYS
+  tokenValidationCacheTtlSeconds: 3600 # TOKEN_VALIDATION_CACHE_TTL_SECONDS
   introspectUrl: "https://placeholder.example.com" # INTROSPECT_URL
   introspectClientId: "placeholder" # INTROSPECT_CLIENT_ID
   introspectTimeoutSeconds: 5.0 # INTROSPECT_TIMEOUT_SECONDS
@@ -106,7 +116,8 @@ app:
     name: "intent-agent-secrets"
     key: "GEMINI_API_KEY"
 
-  # INTROSPECT_CLIENT_SECRET - required, no default in Settings.
+  # INTROSPECT_CLIENT_SECRET - required with tokenValidationType "introspection"; with "offline",
+  # clear name to leave it unset.
   introspectClientSecretRef:
     name: "intent-agent-secrets"
     key: "INTROSPECT_CLIENT_SECRET"

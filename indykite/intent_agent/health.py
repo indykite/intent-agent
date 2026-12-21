@@ -17,9 +17,10 @@ from typing import Any
 import httpx2
 from redis.asyncio import Redis
 
+from indykite.intent_agent import auth
 from indykite.intent_agent.audit import http as audit_http
 from indykite.intent_agent.audit.sender import build_http_config
-from indykite.intent_agent.config import Settings
+from indykite.intent_agent.config import Settings, TokenValidation
 from indykite.intent_agent.dependency_status import (
     AUDIT_FILE,
     AUDIT_WEBHOOK,
@@ -29,6 +30,7 @@ from indykite.intent_agent.dependency_status import (
     OK,
     REDIS,
     SCHEMA,
+    SIGNING_KEYS,
     UNKNOWN,
     DependencyStatus,
     describe_failure,
@@ -78,10 +80,18 @@ class HealthChecker:
         }
 
     def _dependencies(self) -> dict[str, bool]:
-        """Every dependency that can appear in the report, and whether this deployment uses it."""
+        """Every dependency that can appear in the report, and whether this deployment uses it.
+
+        Token checks appear only for the validation configured, never as `disabled`.
+        """
+        token_checks = {}
+        if self._settings.introspection_configured:
+            token_checks[INTROSPECTION] = True
+        if self._settings.token_validation_type is TokenValidation.OFFLINE:
+            token_checks[SIGNING_KEYS] = True
         return {
             IKG: True,
-            INTROSPECTION: True,
+            **token_checks,
             GEMINI: self._settings.llm_provider == "gemini",
             AUDIT_WEBHOOK: self._settings.audit_delivery == "webhook",
             AUDIT_FILE: self._settings.audit_delivery == "file",
@@ -97,6 +107,7 @@ class HealthChecker:
         probes: dict[str, Callable[[], Awaitable[None]]] = {
             IKG: self._probe_ikg,
             INTROSPECTION: self._probe_introspection,
+            SIGNING_KEYS: self._probe_token_keys,
             GEMINI: self._probe_gemini,
             AUDIT_WEBHOOK: self._probe_audit_webhook,
             AUDIT_FILE: self._probe_audit_file,
@@ -146,10 +157,18 @@ class HealthChecker:
 
         The token is a dummy; `active: false` is the expected answer.
         """
+        url, client_id, secret = (
+            self._settings.introspect_url,
+            self._settings.introspect_client_id,
+            self._settings.introspect_client_secret,
+        )
+        if url is None or client_id is None or secret is None:
+            message = "introspection is not configured"
+            raise _ProbeFailedError(message)
         async with httpx2.AsyncClient(timeout=self._settings.health_check_timeout_seconds) as client:
             response = await client.post(
-                str(self._settings.introspect_url),
-                auth=(self._settings.introspect_client_id, self._settings.introspect_client_secret.get_secret_value()),
+                str(url),
+                auth=(client_id, secret.get_secret_value()),
                 headers={"Accept": "application/json"},
                 data={"token": "health-check", "token_type_hint": "access_token"},
             )
@@ -166,6 +185,17 @@ class HealthChecker:
         if not isinstance(payload, dict) or not isinstance(payload.get("active"), bool):
             message = "response is not an RFC 7662 introspection answer"
             raise _ProbeFailedError(message)
+
+    async def _probe_token_keys(self) -> None:
+        """The IdP's signing keys can be read: configured, or fetched from the key set (via discovery)."""
+        validator = auth.build_token_validator(self._settings)
+        if not isinstance(validator, auth.OfflineValidator):
+            message = "token validation is not offline"
+            raise _ProbeFailedError(message)
+        try:
+            await validator.load_signing_keys()
+        except auth.SigningKeysError as exc:
+            raise _ProbeFailedError(str(exc)) from exc
 
     async def _probe_gemini(self) -> None:
         """Gemini is reachable, accepts our API key, and knows the configured model.

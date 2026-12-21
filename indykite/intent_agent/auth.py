@@ -1,3 +1,5 @@
+import asyncio
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -7,6 +9,7 @@ from http import HTTPStatus
 from typing import Any
 
 import httpx2
+import jwt
 from a2a.server.context import ServerCallContext
 from a2a.server.routes.common import DefaultServerCallContextBuilder
 from a2a.types import AgentCard, HTTPAuthSecurityScheme, SecurityRequirement, SecurityScheme, StringList
@@ -21,7 +24,8 @@ from starlette.status import (
 )
 from starlette.types import ASGIApp
 
-from indykite.intent_agent.dependency_status import INTROSPECTION, DependencyStatus
+from indykite.intent_agent.config import ASYMMETRIC_KEY_TYPES, MAX_SIGNING_KEYS, Settings, TokenValidation
+from indykite.intent_agent.dependency_status import INTROSPECTION, SIGNING_KEYS, DependencyStatus
 
 logger = logging.getLogger(__name__)
 
@@ -80,16 +84,21 @@ class IntrospectionConfig:
     timeout_seconds: float = 5.0
 
 
-async def validate_access_token(token: str, config: IntrospectionConfig) -> dict[str, Any]:
-    """Validate an access token via RFC 7662 introspection and return its claims.
+async def validate_access_token(token: str, config: "TokenValidator") -> dict[str, Any]:
+    """Validate an access token the configured way and return its claims in the introspection shape.
 
-    Raises TokenValidationError, classified by TokenFailure, if the token is blank, inactive or
-    for another audience, or the IdP call fails.
+    Raises TokenValidationError, classified by TokenFailure, if the token is blank or refused.
     """
     if not token.strip():
         message = "No token provided"
         raise TokenValidationError(message, TokenFailure.CALLER)
+    if isinstance(config, OfflineValidator):
+        return await config.validate(token)
+    return await _introspect(token, config)
 
+
+async def _introspect(token: str, config: IntrospectionConfig) -> dict[str, Any]:
+    """Validate a non-blank token via RFC 7662 introspection, raising TokenValidationError on any failure."""
     try:
         async with httpx2.AsyncClient() as client:
             response = await client.post(
@@ -161,6 +170,361 @@ def _validate_introspection_claims(payload: object, expected_audience: str) -> d
     return payload
 
 
+class SigningKeysError(Exception):
+    """The IdP's discovery document or key set could not be fetched or used.
+
+    The message is secret-free, so /health can show it.
+    """
+
+
+@dataclass(frozen=True, slots=True)
+class OfflineConfig:
+    """What OfflineValidator checks a JWT against, and where it gets the IdP's signing keys.
+
+    Keys: `keys` as given, else `jwks_uri`, else discovery; `introspection` handles non-JWTs.
+    """
+
+    issuer: str
+    expected_audience: str
+    jwks_uri: str | None = None
+    keys: tuple[Mapping[str, Any], ...] = ()
+    cache_ttl_seconds: float = 0.0
+    introspection: IntrospectionConfig | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _SigningKey:
+    """One usable public key of the IdP, with the algorithms its own JWK allows."""
+
+    kid: str | None
+    key: Any
+    algorithms: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Cached:
+    value: Any
+    expires_at: float
+
+
+_REFUSED_JWT_MESSAGE = "Token is not valid"
+_NOT_A_JWT_MESSAGE = "Token is not a JWT"
+_KEYS_UNREADABLE_MESSAGE = "Signing keys could not be read"
+_DISCOVERY_PATH = "/.well-known/openid-configuration"
+_DEFAULT_KEY_CACHE_TTL_SECONDS = 3600.0
+_KEY_FETCH_TIMEOUT_SECONDS = 10.0
+_MAX_RESPONSE_BYTES = 1 << 20
+# Bounds how often tokens with made-up key IDs can make us refetch the provider's key set.
+_KEY_REFETCH_INTERVAL_SECONDS = 5 * 60.0
+_CLOCK_SKEW_SECONDS = 1
+_RSA_ALGORITHMS = ("RS256", "RS384", "RS512", "PS256", "PS384", "PS512")
+# Asymmetric only: a JWK naming an HMAC algorithm, or none, would let a public key act as a shared secret.
+_ASYMMETRIC_ALGORITHMS = frozenset({*_RSA_ALGORITHMS, "ES256", "ES256K", "ES384", "ES512", "EdDSA"})
+
+
+def _signing_key(jwk: object) -> _SigningKey | None:
+    """The public key a JWK describes and the algorithms to verify with; None for a JWK that isn't one.
+
+    The algorithms come from the JWK, never from a token.
+    """
+    if not isinstance(jwk, Mapping) or jwk.get("kty") not in ASYMMETRIC_KEY_TYPES or "d" in jwk:
+        return None
+    alg = jwk.get("alg")
+    try:
+        if alg is not None:
+            algorithms: tuple[str, ...] = (alg,)
+        elif jwk["kty"] == "RSA":
+            algorithms = _RSA_ALGORITHMS
+        else:
+            algorithms = (jwt.PyJWK(dict(jwk)).algorithm_name,)
+        if not set(algorithms) <= _ASYMMETRIC_ALGORITHMS:
+            return None
+        key = jwt.PyJWK(dict(jwk), algorithm=algorithms[0]).key
+    except (jwt.PyJWKError, jwt.InvalidKeyError, TypeError, ValueError):
+        return None
+    kid = jwk.get("kid")
+    return _SigningKey(kid if isinstance(kid, str) and kid else None, key, algorithms)
+
+
+def _signing_keys(jwks: object, *, source: str) -> tuple[_SigningKey, ...]:
+    """The usable keys of a JWK Set body (`{"keys": [...]}`); raises SigningKeysError for a body that isn't one."""
+    if not isinstance(jwks, Mapping) or not isinstance(jwks.get("keys"), list):
+        message = f"{source} is not a JWK Set"
+        raise SigningKeysError(message)
+    entries = jwks["keys"]
+    if len(entries) > MAX_SIGNING_KEYS:
+        message = f"{source} has {len(entries)} keys, more than the {MAX_SIGNING_KEYS} supported"
+        raise SigningKeysError(message)
+    keys = tuple(key for key in map(_signing_key, entries) if key is not None)
+    if len(keys) < len(entries):
+        logger.warning("%s: ignored %d key(s) that are not asymmetric public keys", source, len(entries) - len(keys))
+    return keys
+
+
+def _unverified_claims(token: str) -> dict[str, Any] | None:
+    """The claims of a token that is a JWT, read without verifying it; None for any other token."""
+    try:
+        return jwt.decode(token, options={"verify_signature": False})
+    except jwt.DecodeError:
+        return None
+
+
+def _token_key_id(token: str) -> str | None:
+    kid = jwt.get_unverified_header(token).get("kid")
+    return kid if isinstance(kid, str) and kid else None
+
+
+class OfflineValidator:
+    """Validates a JWT without asking the IdP about it, against the IdP's public signing keys.
+
+    Revocation isn't seen: a revoked JWT stays valid until it expires.
+    """
+
+    def __init__(
+        self,
+        config: OfflineConfig,
+        dependency_status: DependencyStatus | None = None,
+    ) -> None:
+        """Parse the configured keys, if any; nothing is fetched until the first token or load_signing_keys."""
+        self._config = config
+        self._status = dependency_status
+        self._ttl = config.cache_ttl_seconds or _DEFAULT_KEY_CACHE_TTL_SECONDS
+        self._configured_keys = (
+            _signing_keys({"keys": list(config.keys)}, source="TOKEN_VALIDATION_KEYS") if config.keys else None
+        )
+        self._discovery: _Cached | None = None
+        self._key_sets: dict[str, _Cached] = {}
+        self._last_refetch: dict[str, float] = {}
+        self._lock = asyncio.Lock()
+
+    async def load_signing_keys(self) -> None:
+        """Make sure the signing keys can be read (from the cache when fresh); raises SigningKeysError if not."""
+        await self._keys()
+
+    async def validate(self, token: str) -> dict[str, Any]:
+        """Validate a non-blank token and return its claims with `active: true`; raises TokenValidationError."""
+        unverified = _unverified_claims(token)
+        if unverified is None:
+            return await self._validate_opaque(token)
+        try:
+            keys = await self._keys()
+        except SigningKeysError as exc:
+            logger.exception("Offline token validation: the signing keys could not be read")
+            raise TokenValidationError(_KEYS_UNREADABLE_MESSAGE, TokenFailure.PROVIDER) from exc
+
+        try:
+            try:
+                claims = self._verify(token, keys)
+            except jwt.InvalidSignatureError:
+                refetched = await self._refetch_for_unknown_kid(token, keys)
+                if refetched is None:
+                    raise
+                claims = self._verify(token, refetched)
+        except jwt.InvalidTokenError as exc:
+            logger.info(
+                "Offline token validation refused a token (%s): iss %r, aud %r; expected issuer %r, audience %r",
+                exc,
+                unverified.get("iss"),
+                unverified.get("aud"),
+                self._config.issuer,
+                self._config.expected_audience,
+            )
+            raise TokenValidationError(_REFUSED_JWT_MESSAGE, TokenFailure.CALLER) from exc
+        return {**claims, "active": True}
+
+    def _verify(self, token: str, keys: tuple[_SigningKey, ...]) -> dict[str, Any]:
+        """Verify the token against every candidate key, then its claims; raises jwt.InvalidTokenError.
+
+        A failed signature tries the next candidate; a failed claim on a verified signature is final.
+        """
+        kid = _token_key_id(token)
+        candidates = [key for key in keys if kid is None or key.kid in {kid, None}]
+        failure: jwt.InvalidTokenError = jwt.InvalidSignatureError("no signing key matches the token")
+        for candidate in candidates:
+            try:
+                return jwt.decode(
+                    token,
+                    candidate.key,
+                    algorithms=list(candidate.algorithms),
+                    audience=self._config.expected_audience,
+                    issuer=self._config.issuer,
+                    leeway=_CLOCK_SKEW_SECONDS,
+                    options={"require": ["exp", "iss", "aud"]},
+                )
+            except (jwt.InvalidSignatureError, jwt.InvalidAlgorithmError, jwt.InvalidKeyError) as exc:
+                failure = exc
+        if not isinstance(failure, jwt.InvalidSignatureError):
+            failure = jwt.InvalidSignatureError(str(failure))
+        raise failure
+
+    async def _validate_opaque(self, token: str) -> dict[str, Any]:
+        """Introspect a token that isn't a JWT when introspection is configured, else refuse it as the caller's."""
+        introspection = self._config.introspection
+        if introspection is None:
+            logger.info("Offline token validation refused a token that is not a JWT: introspection is not configured")
+            raise TokenValidationError(_NOT_A_JWT_MESSAGE, TokenFailure.CALLER)
+        try:
+            claims = await _introspect(token, introspection)
+        except TokenValidationError as exc:
+            _record_introspection(self._status, exc)
+            raise
+        _record_introspection(self._status, None)
+        return claims
+
+    async def _keys(self) -> tuple[_SigningKey, ...]:
+        """The configured keys, else the fetched set (from the cache when fresh)."""
+        if self._configured_keys is not None:
+            self._record_keys(None)
+            return self._configured_keys
+        async with self._lock:
+            try:
+                jwks_uri = await self._jwks_uri()
+                keys = await self._key_set(jwks_uri)
+            except SigningKeysError as exc:
+                self._record_keys(exc)
+                raise
+        self._record_keys(None)
+        return keys
+
+    async def _refetch_for_unknown_kid(
+        self, token: str, cached: tuple[_SigningKey, ...]
+    ) -> tuple[_SigningKey, ...] | None:
+        """Refetch the key set when the token names a key ID it lacks - the provider may have rotated.
+
+        None when there is nothing to refetch, it was refetched within 5 minutes, or it failed.
+        """
+        kid = _token_key_id(token)
+        if self._configured_keys is not None or kid is None or any(key.kid == kid for key in cached):
+            return None
+        async with self._lock:
+            try:
+                jwks_uri = await self._jwks_uri()
+            except SigningKeysError:
+                return None
+            now = time.monotonic()
+            last = self._last_refetch.get(jwks_uri)
+            if last is not None and now - last < _KEY_REFETCH_INTERVAL_SECONDS:
+                logger.info("Offline token validation: unknown key ID %r, key set refetched recently", kid)
+                return None
+            self._last_refetch[jwks_uri] = now
+            self._key_sets.pop(jwks_uri, None)
+            try:
+                keys = await self._key_set(jwks_uri)
+            except SigningKeysError as exc:
+                logger.warning("Offline token validation: refetching the key set for key ID %r failed: %s", kid, exc)
+                self._record_keys(exc)
+                return None
+        self._record_keys(None)
+        logger.info("Offline token validation: refetched the key set for unknown key ID %r", kid)
+        return keys
+
+    async def _jwks_uri(self) -> str:
+        """The configured key set URI, else the `jwks_uri` of the issuer's discovery document (cached)."""
+        if self._config.jwks_uri:
+            return self._config.jwks_uri
+        now = time.monotonic()
+        if self._discovery is None or self._discovery.expires_at <= now:
+            url = self._config.issuer.rstrip("/") + _DISCOVERY_PATH
+            document = await self._fetch_json(url, "discovery document")
+            jwks_uri = document.get("jwks_uri") if isinstance(document, Mapping) else None
+            if not isinstance(jwks_uri, str) or not jwks_uri.strip():
+                message = "discovery document has no jwks_uri"
+                raise SigningKeysError(message)
+            self._discovery = _Cached(jwks_uri, now + self._ttl)
+        return self._discovery.value
+
+    async def _key_set(self, jwks_uri: str) -> tuple[_SigningKey, ...]:
+        """The key set at `jwks_uri`, from the cache while it is fresh."""
+        now = time.monotonic()
+        cached = self._key_sets.get(jwks_uri)
+        if cached is not None and cached.expires_at > now:
+            return cached.value
+        keys = _signing_keys(await self._fetch_json(jwks_uri, "key set"), source="key set")
+        self._key_sets[jwks_uri] = _Cached(keys, now + self._ttl)
+        return keys
+
+    async def _fetch_json(self, url: str, what: str) -> object:
+        """GET a JSON body of at most 1 MiB within 10 seconds; raises SigningKeysError otherwise."""
+        body = bytearray()
+        try:
+            async with (
+                asyncio.timeout(_KEY_FETCH_TIMEOUT_SECONDS),
+                httpx2.AsyncClient(timeout=_KEY_FETCH_TIMEOUT_SECONDS) as client,
+                client.stream("GET", url, headers={"Accept": "application/json"}) as response,
+            ):
+                if response.status_code != HTTPStatus.OK:
+                    message = f"{what} returned status {response.status_code}"
+                    raise SigningKeysError(message)
+                async for chunk in response.aiter_bytes():
+                    body += chunk
+                    if len(body) > _MAX_RESPONSE_BYTES:
+                        message = f"{what} is larger than {_MAX_RESPONSE_BYTES} bytes"
+                        raise SigningKeysError(message)
+        except TimeoutError as exc:
+            message = f"{what} request timed out"
+            raise SigningKeysError(message) from exc
+        except httpx2.RequestError as exc:
+            message = f"{what} request failed: {type(exc).__name__}"
+            raise SigningKeysError(message) from exc
+        try:
+            return json.loads(body)
+        except ValueError as exc:
+            message = f"{what} is not JSON"
+            raise SigningKeysError(message) from exc
+
+    def _record_keys(self, failure: SigningKeysError | None) -> None:
+        if self._status is None:
+            return
+        if failure is None:
+            self._status.record_ok(SIGNING_KEYS)
+        else:
+            self._status.record_error(SIGNING_KEYS, str(failure))
+
+
+TokenValidator = IntrospectionConfig | OfflineValidator
+
+
+def _record_introspection(status: DependencyStatus | None, failure: TokenValidationError | None) -> None:
+    """An inactive token is the caller's problem - the IdP answered fine; any other refusal is the IdP's or ours."""
+    if status is None:
+        return
+    if failure is None or failure.failure is TokenFailure.CALLER:
+        status.record_ok(INTROSPECTION)
+    else:
+        status.record_error(INTROSPECTION, str(failure))
+
+
+def build_token_validator(settings: Settings, dependency_status: DependencyStatus | None = None) -> TokenValidator:
+    """The token validator TOKEN_VALIDATION_TYPE configures: introspection, or offline with optional introspection."""
+    introspection = None
+    if settings.introspection_configured:
+        introspection = IntrospectionConfig(
+            introspect_url=str(settings.introspect_url),
+            client_id=settings.introspect_client_id or "",
+            client_secret=settings.introspect_client_secret.get_secret_value()
+            if settings.introspect_client_secret
+            else "",
+            expected_audience=settings.expected_token_audience,
+            timeout_seconds=settings.introspect_timeout_seconds,
+        )
+    if settings.token_validation_type is TokenValidation.INTROSPECTION:
+        if introspection is None:
+            message = "INTROSPECT_URL is required when TOKEN_VALIDATION_TYPE is 'introspection'"
+            raise ValueError(message)
+        return introspection
+    return OfflineValidator(
+        OfflineConfig(
+            issuer=settings.token_issuer or "",
+            expected_audience=settings.expected_token_audience,
+            jwks_uri=str(settings.token_validation_jwks_uri) if settings.token_validation_jwks_uri else None,
+            keys=tuple(settings.token_validation_keys or ()),
+            cache_ttl_seconds=settings.token_validation_cache_ttl_seconds,
+            introspection=introspection,
+        ),
+        dependency_status,
+    )
+
+
 _TOKEN_FAILURE_STATUS = {
     TokenFailure.CALLER: HTTP_401_UNAUTHORIZED,
     TokenFailure.SERVICE: HTTP_500_INTERNAL_SERVER_ERROR,
@@ -180,16 +544,16 @@ def _caller_name(claims: Mapping[str, Any]) -> str:
 
 
 class BearerAuthMiddleware(BaseHTTPMiddleware):
-    """Introspect every request's Bearer token and set `request.user`, the owner the A2A SDK stores tasks under.
+    """Validate every request's Bearer token and set `request.user`, the owner the A2A SDK stores tasks under.
 
     Refusals are passed to `on_rejected` for auditing. `dependency_status` (when given) is told
-    whether the IdP answered, which is what /health reports.
+    whether the IdP answered an introspection, which is what /health reports.
     """
 
     def __init__(
         self,
         app: ASGIApp,
-        config: IntrospectionConfig,
+        config: "TokenValidator",
         on_rejected: RejectionHook,
         dependency_status: DependencyStatus | None = None,
     ) -> None:
@@ -213,7 +577,7 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         self._record_introspection(None)
         caller = _caller_name(claims)
         if not caller:
-            logger.info("Token introspection: active token carries neither sub nor client_id")
+            logger.info("Accepted token carries neither sub nor client_id")
             return await self._reject(request, _NO_CALLER_MESSAGE, HTTP_401_UNAUTHORIZED, token_sent=True)
 
         # Starlette's usual scope for an authenticated caller; the A2A SDK only reads `request.user`.
@@ -222,13 +586,9 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
     def _record_introspection(self, failure: TokenValidationError | None) -> None:
-        """An inactive token is the caller's problem - the IdP answered fine; any other refusal is the IdP's or ours."""
-        if self._status is None:
-            return
-        if failure is None or failure.failure is TokenFailure.CALLER:
-            self._status.record_ok(INTROSPECTION)
-        else:
-            self._status.record_error(INTROSPECTION, str(failure))
+        """Record the introspection outcome; an OfflineValidator records what it called itself."""
+        if isinstance(self._config, IntrospectionConfig):
+            _record_introspection(self._status, failure)
 
     async def _reject(self, request: Request, message: str, status: int, *, token_sent: bool) -> Response:
         """Report the refusal first, while the body is still readable, then answer it (RFC 6750 3)."""
@@ -241,20 +601,22 @@ class BearerAuthMiddleware(BaseHTTPMiddleware):
         return PlainTextResponse(message, status_code=status, headers=headers)
 
 
-def add_bearer_security(card: AgentCard, expected_audience: str) -> None:
+def add_bearer_security(card: AgentCard, expected_audience: str, *, offline: bool = False) -> None:
     """Declare on the agent card the Bearer token BearerAuthMiddleware requires, so a client can
     discover it before getting a 401. HTTP Bearer, not OAuth2/OpenID: those would advertise the
-    IdP's endpoints, which this service doesn't know - it only introspects. No bearer_format (the
-    token isn't decoded here) and no scopes (none are checked).
+    IdP's endpoints, which the card doesn't need. No bearer_format (an opaque token is still
+    accepted where introspection is configured) and no scopes (none are checked).
     """
+    validation = (
+        "verified offline against the identity provider's signing keys"
+        if offline
+        else "validated by RFC 7662 token introspection"
+    )
     card.security_schemes[_BEARER_SECURITY_SCHEME].CopyFrom(
         SecurityScheme(
             http_auth_security_scheme=HTTPAuthSecurityScheme(
                 scheme=_BEARER_AUTH_SCHEME,
-                description=(
-                    "OAuth 2.0 access token, validated by RFC 7662 token introspection; "
-                    f"its audience must include '{expected_audience}'."
-                ),
+                description=f"OAuth 2.0 access token, {validation}; its audience must include '{expected_audience}'.",
             ),
         ),
     )

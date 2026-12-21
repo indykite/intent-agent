@@ -40,10 +40,7 @@
       "additionalProperties": false,
       "required": [
         "indykiteBaseUrl",
-        "introspectUrl",
-        "introspectClientId",
         "geminiApiKeySecretRef",
-        "introspectClientSecretRef",
         "ikAppAgentKeySecretRef"
       ],
       "properties": {
@@ -133,15 +130,58 @@
           "type": "integer",
           "minimum": 1
         },
+        "tokenValidationType": {
+          "type": "string",
+          "enum": [
+            "introspection",
+            "offline"
+          ]
+        },
+        "tokenIssuer": {
+          "type": "string",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "format": "uri",
+              "pattern": "^https?://[^?#]+$"
+            }
+          ]
+        },
+        "tokenValidationJwksUri": {
+          "type": "string",
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "format": "uri",
+              "pattern": "^https?://"
+            }
+          ]
+        },
+        "tokenValidationKeys": {
+          "type": "string"
+        },
+        "tokenValidationCacheTtlSeconds": {
+          "type": "number",
+          "minimum": 0
+        },
         "introspectUrl": {
           "type": "string",
-          "format": "uri",
-          "pattern": "^https?://",
-          "minLength": 1
+          "anyOf": [
+            {
+              "const": ""
+            },
+            {
+              "format": "uri",
+              "pattern": "^https?://"
+            }
+          ]
         },
         "introspectClientId": {
-          "type": "string",
-          "minLength": 1
+          "type": "string"
         },
         "introspectTimeoutSeconds": {
           "type": "number",
@@ -264,12 +304,10 @@
           ],
           "properties": {
             "name": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             },
             "key": {
-              "type": "string",
-              "minLength": 1
+              "type": "string"
             }
           }
         },

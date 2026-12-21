@@ -1,14 +1,18 @@
 """Runtime configuration for the Intent Agent, loaded from environment / .env."""
 
+from enum import StrEnum
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
+import jwt
 from pydantic import (
     Field,
     FilePath,
     HttpUrl,
     IPvAnyAddress,
+    NonNegativeFloat,
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
@@ -24,6 +28,19 @@ _LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 LlmProvider = Literal["gemini", "openai"]
 # The name OpenAI requires on a JSON-schema response format. The model sees it: not a setting.
 OPENAI_RESPONSE_FORMAT_NAME = "intent_extraction"
+
+
+class TokenValidation(StrEnum):
+    """TOKEN_VALIDATION_TYPE: how a caller's access token is validated."""
+
+    INTROSPECTION = "introspection"
+    OFFLINE = "offline"
+
+
+# The most keys a signing key set may hold, configured or fetched: every key may be tried against a signature.
+MAX_SIGNING_KEYS = 32
+# Public-key JWK types; a symmetric (`oct`) key would let a public key act as a shared secret.
+ASYMMETRIC_KEY_TYPES = frozenset({"RSA", "EC", "OKP"})
 _AuditDelivery = Literal["file", "webhook"]
 _AuditHttpMethod = Literal["POST", "PUT"]
 _AuditHttpAuthType = Literal["mTLS", "no-auth", "api-key"]
@@ -90,10 +107,21 @@ class Settings(BaseSettings):
     cache_backend: Literal["memory", "redis"] = "memory"
     redis_url: RedisDsn | None = None
 
-    introspect_url: HttpUrl
-    introspect_client_id: str = Field(min_length=1)
-    introspect_client_secret: SecretStr = Field(min_length=1)
+    # As the Agent Gateway's `validation.type`: `introspection` needs the INTROSPECT_* settings,
+    # `offline` needs TOKEN_ISSUER and uses INTROSPECT_*, if set, for tokens that aren't JWTs.
+    token_validation_type: TokenValidation = TokenValidation.INTROSPECTION
+    introspect_url: HttpUrl | None = None
+    introspect_client_id: str | None = Field(min_length=1, default=None)
+    introspect_client_secret: SecretStr | None = Field(min_length=1, default=None)
     introspect_timeout_seconds: PositiveFloat = 5.0
+    # Offline validation. TOKEN_ISSUER is compared with a token's `iss` exactly, so it is kept as
+    # written (no HttpUrl normalisation): Auth0's ends with a slash, and so must the setting.
+    token_issuer: str | None = Field(min_length=1, default=None)
+    token_validation_jwks_uri: HttpUrl | None = None
+    # The IdP's public keys, a JSON array of JWKs; with them, nothing is fetched.
+    token_validation_keys: list[dict[str, Any]] | None = None
+    # How long the fetched key set and discovery document are kept; 0 means the default.
+    token_validation_cache_ttl_seconds: NonNegativeFloat = 3600.0
     # The `aud` value expected on an incoming access token.
     expected_token_audience: str = Field(min_length=1, default="intent_agent")
 
@@ -125,6 +153,38 @@ class Settings(BaseSettings):
         """Accept `post`/`put` in any case, like the IAG does, before the Literal check."""
         return value.upper() if isinstance(value, str) else value
 
+    @field_validator("token_issuer")
+    @classmethod
+    def _check_token_issuer(cls, value: str | None) -> str | None:
+        """Accept only an absolute http(s) URL without query or fragment, kept exactly as written."""
+        if value is None:
+            return value
+        parts = urlsplit(value)
+        if parts.scheme not in {"http", "https"} or not parts.netloc or parts.query or parts.fragment:
+            message = "TOKEN_ISSUER must be an absolute http or https URL without query or fragment"
+            raise ValueError(message)
+        return value
+
+    @field_validator("token_validation_keys")
+    @classmethod
+    def _check_token_validation_keys(cls, value: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+        """Accept 1 to 32 asymmetric public JWKs; a private, symmetric or unreadable key fails startup."""
+        if value is None:
+            return value
+        if not value or len(value) > MAX_SIGNING_KEYS:
+            message = f"TOKEN_VALIDATION_KEYS must hold between 1 and {MAX_SIGNING_KEYS} keys"
+            raise ValueError(message)
+        for index, key in enumerate(value):
+            if key.get("kty") not in ASYMMETRIC_KEY_TYPES or "d" in key:
+                message = f"TOKEN_VALIDATION_KEYS[{index}] is not an RSA, EC or OKP public key"
+                raise ValueError(message)
+            try:
+                jwt.PyJWK(key)
+            except (jwt.PyJWKError, jwt.InvalidKeyError, TypeError, ValueError) as exc:
+                message = f"TOKEN_VALIDATION_KEYS[{index}] is not a usable JWK"
+                raise ValueError(message) from exc
+        return value
+
     @property
     def llm_model(self) -> str:
         """The configured LLM_PROVIDER's model, read from that provider's own setting (GEMINI_MODEL, OPENAI_MODEL).
@@ -155,6 +215,40 @@ class Settings(BaseSettings):
             message = "OPENAI_MODEL is required when LLM_PROVIDER is 'openai'"
             raise ValueError(message)
         return self
+
+    @model_validator(mode="after")
+    def _require_token_validation_config(self) -> "Settings":
+        """Reject a TOKEN_VALIDATION_TYPE without the settings it needs, or with conflicting ones."""
+        # SecretStr isn't stripped by str_strip_whitespace, so a whitespace-only secret counts as missing.
+        secret = self.introspect_client_secret
+        introspection = {
+            "INTROSPECT_URL": self.introspect_url is not None,
+            "INTROSPECT_CLIENT_ID": self.introspect_client_id is not None,
+            "INTROSPECT_CLIENT_SECRET": secret is not None and bool(secret.get_secret_value().strip()),
+        }
+        missing = [name for name, present in introspection.items() if not present]
+        if self.token_validation_type is TokenValidation.INTROSPECTION:
+            if missing:
+                message = f"{missing[0]} is required when TOKEN_VALIDATION_TYPE is 'introspection'"
+                raise ValueError(message)
+            return self
+        if self.token_issuer is None:
+            message = "TOKEN_ISSUER is required when TOKEN_VALIDATION_TYPE is 'offline'"
+            raise ValueError(message)
+        if self.token_validation_jwks_uri is not None and self.token_validation_keys is not None:
+            message = "TOKEN_VALIDATION_JWKS_URI and TOKEN_VALIDATION_KEYS cannot both be set"
+            raise ValueError(message)
+        if 0 < len(missing) < len(introspection):
+            message = (
+                f"{missing[0]} is required when TOKEN_VALIDATION_TYPE is 'offline' and any INTROSPECT_* setting is set"
+            )
+            raise ValueError(message)
+        return self
+
+    @property
+    def introspection_configured(self) -> bool:
+        """Whether INTROSPECT_URL and its client credentials are set - always so in introspection mode."""
+        return self.introspect_url is not None
 
     @model_validator(mode="after")
     def _require_webhook_config(self) -> "Settings":

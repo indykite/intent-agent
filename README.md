@@ -57,10 +57,11 @@ curl http://localhost:6003/.well-known/agent-card.json
 ```
 
 `/health` returns JSON: the agent `version`, the data `schema` state (status + version hash) and the
-state of each dependency in use - `ikg`, `token_introspection`, `gemini`, the audit sink (`audit_webhook`
+state of each dependency in use - `ikg`, `token_introspection` (when the `INTROSPECT_*` settings are
+set), `token_keys` (the identity provider's signing keys, with `TOKEN_VALIDATION_TYPE=offline`), `gemini`, the audit sink (`audit_webhook`
 or `audit_file`, whichever `AUDIT_DELIVERY` selects) and `redis` when `CACHE_BACKEND=redis` (`disabled`
 otherwise). `/health` makes no network calls itself: every entry is the outcome of the latest real call
-this process made to that dependency (schema/policy fetch, introspection, LLM call, audit delivery,
+this process made to that dependency (schema/policy fetch, introspection, signing key fetch, LLM call, audit delivery,
 cache access), with `checked_at` and a `source` of `traffic`. At startup the schema fetch records its
 outcome (`source: startup`), and each dependency still without one is probed once (bounded by
 `HEALTH_CHECK_TIMEOUT_SECONDS`), so one that has seen no traffic yet still has a state - the startup
@@ -72,7 +73,8 @@ restart can fix.
 Send a prompt. This is the A2A JSON-RPC transport, not a REST API: note the `A2A-Version` header,
 the `SendMessage` method name, the `ROLE_USER` role and the caller's `subject_type`/`subject_id`
 in `message.metadata`. The Bearer token authenticates the calling client (via RFC 7662 token
-introspection), not the subject. Every JSON-RPC method needs it, but only `SendMessage` is served
+introspection, or offline against the identity provider's signing keys - see
+[Token validation](#token-validation)), not the subject. Every JSON-RPC method needs it, but only `SendMessage` is served
 (`GetTask`, `ListTasks` and `CancelTask` answer "unsupported operation"). The agent card stays public
 and advertises the requirement as an HTTP Bearer scheme (`securitySchemes` / `securityRequirements`):
 
@@ -118,8 +120,9 @@ if any of these is missing or blank:
 | `OPENAI_API_KEY`, `OPENAI_MODEL` | OpenAI API key and model used for extraction (both required when `LLM_PROVIDER` is `openai`; the model has no default). The default `LLM_TIMEOUT_SECONDS` of 3 s is short for an OpenAI reasoning model: raise it, and `REQUEST_TIMEOUT_SECONDS` with it, if calls time out |
 | `INDYKITE_BASE_URL` | IndyKite platform base URL; the graph schema and policies are fetched from it |
 | `IK_APP_AGENT_KEY` | IndyKite AppAgent credential sent as `X-IK-ClientKey` |
-| `INTROSPECT_URL` | RFC 7662 token introspection endpoint of the identity provider |
+| `INTROSPECT_URL` | RFC 7662 token introspection endpoint of the identity provider (required with the default `TOKEN_VALIDATION_TYPE=introspection`) |
 | `INTROSPECT_CLIENT_ID`, `INTROSPECT_CLIENT_SECRET` | Credentials for that endpoint |
+| `TOKEN_ISSUER` | The identity provider's issuer (required with `TOKEN_VALIDATION_TYPE=offline`, see [Token validation](#token-validation)) |
 | `AUDIT_DELIVERY` | `file` or `webhook`; auditing cannot be switched off |
 
 Commonly tuned optional settings:
@@ -137,8 +140,37 @@ Commonly tuned optional settings:
 | `TOOL_CALL_MAX_ITERATIONS` | `5` | Tool-call rounds before giving up |
 | `SCHEMA_REFRESH_TTL_MINUTES`, `POLICY_REFRESH_TTL_MINUTES` | `5.0` | How long a cached schema / policy list is served |
 | `CACHE_BACKEND`, `REDIS_URL` | `memory`, - | `redis` shares the schema cache between instances; `REDIS_URL` is then required |
-| `EXPECTED_TOKEN_AUDIENCE` | `intent_agent` | Required `aud` of the caller's token. Published in the public agent card, so a client can request the right token |
+| `EXPECTED_TOKEN_AUDIENCE` | `intent_agent` | Required `aud` of the caller's token, in both validation modes. Published in the public agent card, so a client can request the right token |
+| `TOKEN_VALIDATION_TYPE` | `introspection` | `introspection` or `offline`, see [Token validation](#token-validation) |
+| `TOKEN_VALIDATION_JWKS_URI`, `TOKEN_VALIDATION_KEYS` | - | Offline only: where the signing keys come from (at most one of the two) |
+| `TOKEN_VALIDATION_CACHE_TTL_SECONDS` | `3600` | Offline only: how long the fetched key set and discovery document are kept (`0` = the default) |
 | `LOG_LEVEL` | `INFO` | Python log level (`.env.example` sets `DEBUG` for local runs) |
+
+### Token validation
+
+The caller's Bearer token is validated one of two ways, the same as the Agent Gateway's
+`identity_provider.validation.type`:
+
+- **`introspection`** (the default): every token is posted to `INTROSPECT_URL` (RFC 7662) with
+  `INTROSPECT_CLIENT_ID`/`INTROSPECT_CLIENT_SECRET`; all three are required.
+- **`offline`**: for an identity provider that issues JWT access tokens but has no introspection
+  endpoint (Auth0, for one). The JWT is verified here, against the provider's public signing keys.
+  `TOKEN_ISSUER` is required. A token is accepted only when its signature verifies against one of
+  the keys (the algorithm is taken from the key, never from the token), its `iss` equals
+  `TOKEN_ISSUER` character for character (Auth0's issuer ends with `/`, so the setting must too),
+  it has an `exp` in the future, its `nbf`/`iat` are valid now (one second of clock skew), its
+  `aud` includes `EXPECTED_TOKEN_AUDIENCE`, and it names its caller in `sub` or `client_id`.
+
+  The keys are `TOKEN_VALIDATION_KEYS` (a JSON array of JWKs, never fetched), else the key set at
+  `TOKEN_VALIDATION_JWKS_URI`, else the `jwks_uri` of the issuer's discovery document
+  (`<TOKEN_ISSUER without trailing slashes>/.well-known/openid-configuration`). Fetched keys are
+  cached for `TOKEN_VALIDATION_CACHE_TTL_SECONDS`; a token signed with a key ID the cached set
+  doesn't have refetches it once (at most once every 5 minutes), so a key rotation is picked up.
+  A token that is not a JWT is introspected when the `INTROSPECT_*` settings are set (all three or
+  none), and refused with 401 otherwise. A key set that can't be fetched or used is a 502.
+
+  **Trade-off:** the provider is never asked about a JWT, so a token it has revoked stays valid
+  until it expires. Use introspection where revocation must take effect immediately.
 
 `ADVERTISED_URL` is published on the agent card and never checked or derived from the deployment, so
 it has to be kept in step with it by hand: its protocol, hostname and port must be the ones callers

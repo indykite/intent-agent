@@ -22,6 +22,7 @@ Source = Literal["startup", "traffic"]
 
 IKG = "ikg"
 INTROSPECTION = "token_introspection"
+SIGNING_KEYS = "token_keys"
 GEMINI = "gemini"
 AUDIT_WEBHOOK = "audit_webhook"
 AUDIT_FILE = "audit_file"
