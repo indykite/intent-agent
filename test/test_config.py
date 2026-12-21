@@ -1,7 +1,11 @@
+import re
+
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 from pydantic import ValidationError
 
-from indykite.intent_agent.config import Settings
+from indykite.intent_agent.config import Settings, TokenValidation
 
 _DEFAULT_INTENT_PORT = 6003
 _DEFAULT_HEALTH_PORT = 8001
@@ -493,4 +497,122 @@ def test_api_key_auth_rejects_blank_key(monkeypatch):
     _set_webhook_env(monkeypatch, auth_type="api-key")
     monkeypatch.setenv("AUDIT_HTTP_API_KEY", "   ")
     with pytest.raises(ValidationError, match="api-key auth requires AUDIT_HTTP_API_KEY"):
+        Settings(_env_file=None)
+
+
+_AUTH0_ISSUER = "https://tenant.example.auth0.com/"
+_ISSUER_WITHOUT_SLASH = "https://tenant.example.auth0.com"
+_DEFAULT_KEY_CACHE_TTL_SECONDS = 3600.0
+_RSA_JWK = RSAAlgorithm.to_jwk(rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key())
+
+
+def _set_offline_env(monkeypatch):
+    """Switch the baseline to offline validation against an Auth0-style issuer, with no INTROSPECT_* setting."""
+    _set_baseline_env(monkeypatch)
+    for name in ("INTROSPECT_URL", "INTROSPECT_CLIENT_ID", "INTROSPECT_CLIENT_SECRET"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("TOKEN_VALIDATION_TYPE", "offline")
+    monkeypatch.setenv("TOKEN_ISSUER", _AUTH0_ISSUER)
+
+
+def test_token_validation_defaults_to_introspection(monkeypatch):
+    _set_baseline_env(monkeypatch)
+    settings = Settings(_env_file=None)
+    assert settings.token_validation_type is TokenValidation.INTROSPECTION
+    assert settings.token_issuer is None
+    assert settings.token_validation_jwks_uri is None
+    assert settings.token_validation_keys is None
+    assert settings.token_validation_cache_ttl_seconds == _DEFAULT_KEY_CACHE_TTL_SECONDS
+
+
+def test_offline_needs_no_introspection_settings(monkeypatch):
+    _set_offline_env(monkeypatch)
+    settings = Settings(_env_file=None)
+    assert settings.token_validation_type is TokenValidation.OFFLINE
+    assert not settings.introspection_configured
+
+
+def test_offline_keeps_the_issuer_exactly_as_written(monkeypatch):
+    """No URL normalisation: `iss` is compared character for character."""
+    _set_offline_env(monkeypatch)
+    monkeypatch.setenv("TOKEN_ISSUER", _ISSUER_WITHOUT_SLASH)
+    assert Settings(_env_file=None).token_issuer == _ISSUER_WITHOUT_SLASH
+
+
+def test_offline_reads_configured_keys_as_a_json_array(monkeypatch):
+    _set_offline_env(monkeypatch)
+    monkeypatch.setenv("TOKEN_VALIDATION_KEYS", f"[{_RSA_JWK}]")
+    assert Settings(_env_file=None).token_validation_keys[0]["kty"] == "RSA"
+
+
+def test_offline_accepts_a_zero_cache_ttl(monkeypatch):
+    """Zero means the default, as in the gateway."""
+    _set_offline_env(monkeypatch)
+    monkeypatch.setenv("TOKEN_VALIDATION_CACHE_TTL_SECONDS", "0")
+    assert Settings(_env_file=None).token_validation_cache_ttl_seconds == 0
+
+
+@pytest.mark.parametrize(
+    ("env", "message"),
+    [
+        pytest.param({"TOKEN_ISSUER": None}, "TOKEN_ISSUER is required", id="no-issuer"),
+        pytest.param({"TOKEN_ISSUER": "not-a-url"}, "TOKEN_ISSUER must be", id="issuer-not-a-url"),
+        pytest.param({"TOKEN_ISSUER": "ftp://idp.example.com/"}, "TOKEN_ISSUER must be", id="issuer-not-http"),
+        pytest.param({"TOKEN_ISSUER": "https://idp.example.com/?a=1"}, "TOKEN_ISSUER must be", id="issuer-query"),
+        pytest.param({"TOKEN_ISSUER": "https://idp.example.com/#f"}, "TOKEN_ISSUER must be", id="issuer-fragment"),
+        pytest.param(
+            {"TOKEN_VALIDATION_JWKS_URI": "https://idp.example.com/jwks", "TOKEN_VALIDATION_KEYS": f"[{_RSA_JWK}]"},
+            "cannot both be set",
+            id="jwks-uri-and-keys",
+        ),
+        pytest.param(
+            {"TOKEN_VALIDATION_JWKS_URI": "ftp://idp.example.com/jwks"},
+            "token_validation_jwks_uri",
+            id="jwks-uri-not-http",
+        ),
+        pytest.param({"TOKEN_VALIDATION_KEYS": "[]"}, "between 1 and 32", id="no-keys"),
+        pytest.param({"TOKEN_VALIDATION_KEYS": f"[{','.join([_RSA_JWK] * 33)}]"}, "between 1 and 32", id="33-keys"),
+        pytest.param({"TOKEN_VALIDATION_KEYS": "not json"}, "token_validation_keys", id="keys-not-json"),
+        pytest.param(
+            {"TOKEN_VALIDATION_KEYS": '[{"kty": "oct", "k": "c2VjcmV0"}]'},
+            "TOKEN_VALIDATION_KEYS[0] is not an RSA, EC or OKP public key",
+            id="symmetric-key",
+        ),
+        pytest.param(
+            {"TOKEN_VALIDATION_KEYS": f'[{_RSA_JWK[:-1]}, "d": "private"}}]'},
+            "TOKEN_VALIDATION_KEYS[0] is not an RSA, EC or OKP public key",
+            id="private-key",
+        ),
+        pytest.param(
+            {"TOKEN_VALIDATION_KEYS": '[{"kty": "RSA", "n": "x"}]'},
+            "TOKEN_VALIDATION_KEYS[0] is not a usable JWK",
+            id="unusable-key",
+        ),
+        pytest.param(
+            {"TOKEN_VALIDATION_CACHE_TTL_SECONDS": "-1"}, "token_validation_cache_ttl_seconds", id="negative-cache-ttl"
+        ),
+        pytest.param({"TOKEN_VALIDATION_TYPE": "local"}, "token_validation_type", id="unknown-type"),
+        pytest.param(
+            {"INTROSPECT_URL": "https://idp.example.com/introspect"},
+            "INTROSPECT_CLIENT_ID is required when TOKEN_VALIDATION_TYPE is 'offline'",
+            id="partial-introspection",
+        ),
+    ],
+)
+def test_offline_rejects_an_invalid_combination_at_startup(monkeypatch, env, message):
+    _set_offline_env(monkeypatch)
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, value)
+    with pytest.raises(ValidationError, match=re.escape(message)):
+        Settings(_env_file=None)
+
+
+@pytest.mark.parametrize("env_var", ["INTROSPECT_URL", "INTROSPECT_CLIENT_ID", "INTROSPECT_CLIENT_SECRET"])
+def test_introspection_mode_names_the_missing_setting(monkeypatch, env_var):
+    _set_baseline_env(monkeypatch)
+    monkeypatch.delenv(env_var)
+    with pytest.raises(ValidationError, match=f"{env_var} is required when TOKEN_VALIDATION_TYPE is 'introspection'"):
         Settings(_env_file=None)

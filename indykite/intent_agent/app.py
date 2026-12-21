@@ -31,7 +31,7 @@ from starlette.routing import Route
 from indykite.intent_agent import auth
 from indykite.intent_agent.agent import IntentAgent
 from indykite.intent_agent.audit.sender import Sender, build_sender
-from indykite.intent_agent.config import Settings
+from indykite.intent_agent.config import Settings, TokenValidation
 from indykite.intent_agent.executor import IntentExecutor, subject_from_message
 from indykite.intent_agent.policy import PolicyClient
 from indykite.intent_agent.schema import SchemaClient
@@ -156,7 +156,9 @@ def build_app(
     sender = audit_sender or build_sender(settings, agent.dependency_status)
 
     agent_card = agent.build_agent_card()
-    auth.add_bearer_security(agent_card, settings.expected_token_audience)
+    auth.add_bearer_security(
+        agent_card, settings.expected_token_audience, offline=settings.token_validation_type is TokenValidation.OFFLINE
+    )
     executor = IntentExecutor(agent, sender)
     handler = SendMessageOnlyHandler(
         agent_executor=executor,
@@ -167,13 +169,7 @@ def build_app(
     # Only the JSON-RPC route: the agent card stays public.
     authenticated = Middleware(
         auth.BearerAuthMiddleware,
-        config=auth.IntrospectionConfig(
-            introspect_url=str(settings.introspect_url),
-            client_id=settings.introspect_client_id,
-            client_secret=settings.introspect_client_secret.get_secret_value(),
-            expected_audience=settings.expected_token_audience,
-            timeout_seconds=settings.introspect_timeout_seconds,
-        ),
+        config=auth.build_token_validator(settings, agent.dependency_status),
         on_rejected=executor.audit_rejected_request,
         dependency_status=agent.dependency_status,
     )

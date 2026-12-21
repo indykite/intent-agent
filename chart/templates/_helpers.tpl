@@ -88,6 +88,29 @@ template` time instead of a pod that starts, fails Settings validation, and cras
 {{- end }}
 
 {{/*
+Fail fast on a token validation configuration that config.py's
+Settings._require_token_validation_config would reject at app startup.
+*/}}
+{{- define "service.validateTokenValidation" -}}
+{{- $app := .Values.app }}
+{{- $introspection := list $app.introspectUrl $app.introspectClientId $app.introspectClientSecretRef.name }}
+{{- $set := len (compact $introspection) }}
+{{- if eq $app.tokenValidationType "offline" }}
+{{- if not $app.tokenIssuer }}
+{{- fail "app.tokenIssuer is required when app.tokenValidationType is \"offline\"" }}
+{{- end }}
+{{- if and $app.tokenValidationJwksUri $app.tokenValidationKeys }}
+{{- fail "app.tokenValidationJwksUri and app.tokenValidationKeys cannot both be set" }}
+{{- end }}
+{{- if and (gt $set 0) (lt $set 3) }}
+{{- fail "with app.tokenValidationType \"offline\", set app.introspectUrl, app.introspectClientId and app.introspectClientSecretRef.name all or none" }}
+{{- end }}
+{{- else if lt $set 3 }}
+{{- fail "app.introspectUrl, app.introspectClientId and app.introspectClientSecretRef.name are required when app.tokenValidationType is \"introspection\"" }}
+{{- end }}
+{{- end }}
+
+{{/*
 Fail fast if app.cacheBackend is "redis" but neither an external Redis (app.redisUrlSecretRef) nor
 the chart-managed Redis (redis.enabled) is configured - mirrors config.py's Settings
 ._require_redis_url_for_redis_backend, which rejects this at app startup. name and key are

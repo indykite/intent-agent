@@ -1,7 +1,10 @@
 import asyncio
+import json
 
 import httpx2
 import pytest
+from cryptography.hazmat.primitives.asymmetric import rsa
+from jwt.algorithms import RSAAlgorithm
 
 from indykite.intent_agent.config import Settings
 from indykite.intent_agent.dependency_status import (
@@ -12,6 +15,7 @@ from indykite.intent_agent.dependency_status import (
     INTROSPECTION,
     REDIS,
     SCHEMA,
+    SIGNING_KEYS,
     DependencyStatus,
 )
 from indykite.intent_agent.health import DISABLED, HealthChecker
@@ -283,3 +287,76 @@ def test_webhook_and_redis_are_probed_when_configured(mocker, settings, probe_st
     probe.assert_awaited_once()
     redis.return_value.aclose.assert_awaited_once()
     assert {name: (status.get(name).status, status.get(name).detail) for name in expected} == expected
+
+
+_ISSUER = "https://tenant.example.auth0.com/"
+_RSA_JWK = RSAAlgorithm.to_jwk(rsa.generate_private_key(public_exponent=65537, key_size=2048).public_key())
+
+
+@pytest.fixture
+def offline_settings(baseline_env, monkeypatch):
+    """Offline validation against an Auth0-style issuer, with no INTROSPECT_* setting."""
+    baseline_env()
+    for name in ("INTROSPECT_URL", "INTROSPECT_CLIENT_ID", "INTROSPECT_CLIENT_SECRET"):
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("TOKEN_VALIDATION_TYPE", "offline")
+    monkeypatch.setenv("TOKEN_ISSUER", _ISSUER)
+    return Settings(_env_file=None)
+
+
+def test_offline_report_has_token_keys_and_no_introspection(offline_settings):
+    report = HealthChecker(offline_settings, DependencyStatus()).report()
+
+    assert report["checks"][SIGNING_KEYS] == {"status": "unknown"}
+    assert INTROSPECTION not in report["checks"]
+
+
+def test_offline_report_keeps_introspection_when_it_is_configured(offline_settings):
+    offline_settings.introspect_url = "https://idp.example.com/introspect"
+    offline_settings.introspect_client_id = "client-id"
+
+    checks = HealthChecker(offline_settings, DependencyStatus()).report()["checks"]
+
+    assert {SIGNING_KEYS, INTROSPECTION} <= checks.keys()
+
+
+@pytest.mark.parametrize(
+    ("handler", "expected", "detail"),
+    [
+        pytest.param(
+            lambda request: httpx2.Response(
+                200,
+                json={"jwks_uri": f"{_ISSUER}.well-known/jwks.json"}
+                if request.url.path.endswith("openid-configuration")
+                else {"keys": [json.loads(_RSA_JWK)]},
+            ),
+            "ok",
+            "",
+            id="fetched",
+        ),
+        pytest.param(
+            lambda _request: httpx2.Response(503), "error", "discovery document returned status 503", id="down"
+        ),
+    ],
+)
+def test_token_keys_probe_fetches_the_key_set(mocker, offline_settings, handler, expected, detail):
+    _route(mocker, lambda request: handler(request) if request.url.host.endswith("auth0.com") else _all_ok(request))
+    status = DependencyStatus()
+
+    asyncio.run(HealthChecker(offline_settings, status).probe_all())
+
+    assert (status.get(SIGNING_KEYS).status, status.get(SIGNING_KEYS).detail) == (expected, detail)
+    assert status.get(INTROSPECTION) is None
+
+
+def test_token_keys_probe_is_ok_with_configured_keys_and_no_network(mocker, offline_settings, monkeypatch):
+    monkeypatch.setenv("TOKEN_VALIDATION_KEYS", f"[{_RSA_JWK}]")
+    settings = Settings(_env_file=None)
+    requested = []
+    _route(mocker, lambda request: requested.append(request.url.host) or _all_ok(request))
+    status = DependencyStatus()
+
+    asyncio.run(HealthChecker(settings, status).probe_all())
+
+    assert status.get(SIGNING_KEYS).status == "ok"
+    assert not any(host.endswith("auth0.com") for host in requested)

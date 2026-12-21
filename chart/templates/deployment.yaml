@@ -1,6 +1,7 @@
 {{- include "service.validateCacheBackend" . }}
 {{- include "service.validateRedisConfig" . }}
 {{- include "service.validateTimeouts" . }}
+{{- include "service.validateTokenValidation" . }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -107,12 +108,30 @@ spec:
             - name: REDIS_URL
               value: {{ printf "redis://%s:6379" (include "service.redisHost" .) | quote }}
             {{- end }}
+            - name: TOKEN_VALIDATION_TYPE
+              value: {{ .Values.app.tokenValidationType | quote }}
+            {{- if eq .Values.app.tokenValidationType "offline" }}
+            - name: TOKEN_ISSUER
+              value: {{ .Values.app.tokenIssuer | quote }}
+            {{- if .Values.app.tokenValidationJwksUri }}
+            - name: TOKEN_VALIDATION_JWKS_URI
+              value: {{ .Values.app.tokenValidationJwksUri | quote }}
+            {{- end }}
+            {{- if .Values.app.tokenValidationKeys }}
+            - name: TOKEN_VALIDATION_KEYS
+              value: {{ .Values.app.tokenValidationKeys | quote }}
+            {{- end }}
+            - name: TOKEN_VALIDATION_CACHE_TTL_SECONDS
+              value: {{ .Values.app.tokenValidationCacheTtlSeconds | quote }}
+            {{- end }}
+            {{- if .Values.app.introspectUrl }}
             - name: INTROSPECT_URL
               value: {{ .Values.app.introspectUrl | quote }}
             - name: INTROSPECT_CLIENT_ID
               value: {{ .Values.app.introspectClientId | quote }}
             - name: INTROSPECT_TIMEOUT_SECONDS
               value: {{ .Values.app.introspectTimeoutSeconds | quote }}
+            {{- end }}
             - name: EXPECTED_TOKEN_AUDIENCE
               value: {{ .Values.app.expectedTokenAudience | quote }}
             - name: AUDIT_DELIVERY
@@ -165,11 +184,13 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.app.geminiApiKeySecretRef.name }}
                   key: {{ .Values.app.geminiApiKeySecretRef.key }}
+            {{- if .Values.app.introspectClientSecretRef.name }}
             - name: INTROSPECT_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:
                   name: {{ .Values.app.introspectClientSecretRef.name }}
                   key: {{ .Values.app.introspectClientSecretRef.key }}
+            {{- end }}
             - name: IK_APP_AGENT_KEY
               valueFrom:
                 secretKeyRef:

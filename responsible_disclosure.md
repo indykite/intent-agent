@@ -7,7 +7,7 @@ authorization engine, safe.
 
 The Intent Agent sits between an AI agent and an authorization decision. It authenticates callers
 with bearer tokens (validated through RFC 7662 token introspection against an external identity
-provider), sends natural-language prompts, the graph schema and the fetched policy definitions to
+provider, or offline against that provider's public signing keys), sends natural-language prompts, the graph schema and the fetched policy definitions to
 an external LLM, and turns the result into AuthZEN-style evaluations that a downstream engine
 decides on. It also writes an audit
 record for every request. A bug here can therefore be more than a crash: a crafted prompt could
@@ -23,7 +23,7 @@ flaw could let an unauthenticated caller in, and an audit gap could hide either.
   outside the schema, a CEL filter that escapes the `resource` variable).
 - Leaking secrets or internal configuration (API keys, introspection credentials, audit webhook
   credentials) in responses, logs, audit records or error messages.
-- Server-side request forgery or path handling in the schema, policy, introspection or audit
+- Server-side request forgery or path handling in the schema, policy, introspection, signing key or audit
   webhook clients.
 - Inputs that hang the service, exhaust memory or CPU, or defeat the per-request timeouts.
 - Audit records that are lost, duplicated or altered for a request that was served.
