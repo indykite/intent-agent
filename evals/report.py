@@ -23,11 +23,19 @@ _MARK = {True: "✅", False: "❌"}
 
 
 @dataclass(frozen=True, slots=True)
+class EvaluatedModel:
+    """The LLM a run was scored against."""
+
+    provider: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class Report:
     """Everything the renderers need about one run."""
 
     generated_at: str
-    model: str
+    model: EvaluatedModel
     min_correctness: float
     max_p95_latency: float
     results: list[FixtureResult]
@@ -48,7 +56,7 @@ class Report:
 def build_report(
     results: list[FixtureResult],
     *,
-    model: str,
+    model: EvaluatedModel,
     min_correctness: float,
     max_p95_latency: float = MAX_P95_LATENCY_SECONDS,
     full_suite: bool = True,
@@ -138,7 +146,10 @@ def render_text(report: Report) -> str:
     passed = sum(result.passed for result in report.results)
     rerun = sum(1 for result in report.results if result.timeout_retries)
     lines = [
-        f"Golden eval suite - model {report.model} - {passed}/{total} fixtures passed - {report.generated_at}",
+        (
+            f"Golden eval suite - provider {report.model.provider} - model {report.model.name} - "
+            f"{passed}/{total} fixtures passed - {report.generated_at}"
+        ),
         *([f"({rerun} fixture(s) rerun after a timeout - see the JSON report's timeout_retries)"] if rerun else []),
         "",
         "Gates:",
@@ -179,7 +190,10 @@ def render_markdown(report: Report) -> str:
     lines = [
         f"## Golden eval suite: {_MARK[report.passed]} {_STATUS[report.passed]}",
         "",
-        f"Model `{report.model}` · {passed}/{total} fixtures passed · {report.generated_at}",
+        (
+            f"Provider `{report.model.provider}` · Model `{report.model.name}` · "
+            f"{passed}/{total} fixtures passed · {report.generated_at}"
+        ),
         "",
         "| Gate | Required | Observed | Status |",
         "| --- | --- | --- | --- |",
@@ -224,7 +238,8 @@ def to_json(report: Report) -> dict[str, Any]:
     """The run as a JSON-serialisable document (the CI artifact)."""
     return {
         "generated_at": report.generated_at,
-        "model": report.model,
+        "provider": report.model.provider,
+        "model": report.model.name,
         "passed": report.passed,
         "min_correctness": report.min_correctness,
         "max_p95_latency": report.max_p95_latency,

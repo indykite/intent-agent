@@ -5,7 +5,6 @@ from unittest.mock import AsyncMock
 import httpx2
 import pytest
 from langchain_core.messages import AIMessage
-from langchain_openai import ChatOpenAI
 from starlette.status import HTTP_200_OK
 from starlette.testclient import TestClient
 
@@ -129,14 +128,14 @@ def test_gemini_send_message_end_to_end(monkeypatch, mocker, tmp_path):
     assert record["latency_ms"] >= 0
 
 
-_OPENAI_ANSWER = (
+_ANSWER = (
     '{"attack": false, "second_subject": null, "evaluations": '
     '[{"action": {"name": "buy"}, "resource": {"type": "Stock", "id": "AAPL"}, '
     '"context": {"parameters": {"amount": 50}, "filters": null, "qualifiers": null}}], '
     f"{RATING}}}"
 )
 _ACTIVATE_ARGUMENTS = '{"name": "extract-intent"}'
-_OPENAI_ENV = {"LLM_PROVIDER": "openai", "OPENAI_API_KEY": "test-key", "OPENAI_MODEL": "test-model"}
+_ACME_ENV = {"LLM_PROVIDER": "acme", "LLM_BASE_URL": "https://llm.acme.example/v1", "LLM_MODEL": "acme-1"}
 
 
 def _chat_completion(message: dict[str, Any], finish_reason: str) -> dict[str, Any]:
@@ -165,9 +164,9 @@ def _response(output_item: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-# Per OpenAI API: its path, the skill activation and final answer as it returns them, and where
-# its request carries the structured-output format.
-_OPENAI_APIS = {
+# Per API of an OpenAI-compatible endpoint: its path, the skill activation and final answer as it
+# returns them, and where its request carries the structured-output format.
+_APIS = {
     "chat_completions": (
         "/v1/chat/completions",
         [
@@ -184,7 +183,7 @@ _OPENAI_APIS = {
                 },
                 "tool_calls",
             ),
-            _chat_completion({"content": _OPENAI_ANSWER}, "stop"),
+            _chat_completion({"content": _ANSWER}, "stop"),
         ],
         lambda body: body["response_format"]["json_schema"],
     ),
@@ -203,7 +202,7 @@ _OPENAI_APIS = {
                 {
                     "type": "message",
                     "role": "assistant",
-                    "content": [{"type": "output_text", "text": _OPENAI_ANSWER, "annotations": []}],
+                    "content": [{"type": "output_text", "text": _ANSWER, "annotations": []}],
                 }
             ),
         ],
@@ -212,60 +211,9 @@ _OPENAI_APIS = {
 }
 
 
-@pytest.mark.parametrize("api", ["chat_completions", "responses"])
-def test_openai_send_message_end_to_end(monkeypatch, mocker, tmp_path, api):
-    """With LLM_PROVIDER=openai, a SendMessage through the real OpenAI client (HTTP faked) returns the bound intent."""
-    path, answers, format_of = _OPENAI_APIS[api]
-    clients = _prepare(monkeypatch, mocker, tmp_path, **_OPENAI_ENV)
-    requests: list[httpx2.Request] = []
-    remaining = iter(answers)
-
-    def openai_api(request: httpx2.Request) -> httpx2.Response:
-        requests.append(request)
-        return httpx2.Response(HTTP_200_OK, json=next(remaining))
-
-    llm = ChatOpenAI(
-        model="test-model",
-        api_key="test-key",
-        use_responses_api=api == "responses",
-        http_async_client=httpx2.AsyncClient(transport=httpx2.MockTransport(openai_api)),
-    )
-    app, _agent = build_app(Settings(_env_file=None), llm=llm, **clients)
-
-    response = _send_buy_prompt(app)
-
-    task = response.json()["result"]["task"]
-    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
-    assert json.loads(task["artifacts"][0]["parts"][0]["text"]) == {
-        "prompt": "Can I buy 50 shares of AAPL?",
-        "evaluations": [
-            {
-                "action": {"name": "buy"},
-                "resource": {"type": "Stock", "id": "AAPL"},
-                "context": {"parameters": {"amount": 50}},
-                "subject": {"type": "Customer", "id": "test-subject"},
-            }
-        ],
-    }
-    assert [request.url.path for request in requests] == [path, path]
-    first, second = (json.loads(request.content) for request in requests)
-    response_format = format_of(first)
-    assert response_format["strict"] is False
-    assert list(response_format["schema"]["properties"])[:2] == ["attack", "second_subject"]
-    assert "temperature" not in first
-    # Chat Completions nests a tool under "function"; the Responses API doesn't.
-    assert [tool.get("function", tool)["strict"] for tool in first["tools"]] == [True, True, True]
-    # The skill body went back to the model as the tool's result.
-    assert "extract-intent" in json.dumps(second)
-    assert len(json.dumps(second)) > len(json.dumps(first))
-
-    record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
-    assert (record["outcome"], record["llm_provider"], record["llm_model"]) == ("success", "openai", "test-model")
-
-
-def test_openai_failure_is_reported_as_it_is_not_retried_into_a_timeout(monkeypatch, mocker, tmp_path):
-    """A 429 from OpenAI, through the client the service builds itself: one call, answered with its status."""
-    clients = _prepare(monkeypatch, mocker, tmp_path, **_OPENAI_ENV)
+def test_generic_provider_failure_is_reported_as_it_is_not_retried_into_a_timeout(monkeypatch, mocker, tmp_path):
+    """A 429 from the provider, through the client the service builds itself: one call, answered with its status."""
+    clients = _prepare(monkeypatch, mocker, tmp_path, **_ACME_ENV)
     requests: list[httpx2.Request] = []
 
     async def rate_limited(_transport, request: httpx2.Request) -> httpx2.Response:
@@ -278,7 +226,96 @@ def test_openai_failure_is_reported_as_it_is_not_retried_into_a_timeout(monkeypa
     response = _send_buy_prompt(app)
 
     assert len(requests) == 1
-    assert response.json()["error"]["message"] == "openai call failed: OpenAIRateLimitError (status 429)"
+    assert response.json()["error"]["message"] == "acme call failed: OpenAIRateLimitError (status 429)"
     record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
-    assert (record["outcome"], record["llm_provider"]) == ("error", "openai")
-    assert record["message"] == "LlmProviderError: openai call failed: OpenAIRateLimitError (status 429)"
+    assert (record["outcome"], record["llm_provider"]) == ("error", "acme")
+    assert record["message"] == "LlmProviderError: acme call failed: OpenAIRateLimitError (status 429)"
+
+
+_SIGNATURE = {"google": {"thought_signature": "c2lnbmF0dXJl"}}
+
+
+@pytest.mark.parametrize(
+    ("api", "env"),
+    [
+        pytest.param(
+            "chat_completions",
+            {
+                "LLM_PROVIDER": "gemini",
+                "LLM_BASE_URL": "https://generativelanguage.googleapis.com/v1beta/openai",
+                "LLM_MODEL": "gemini-3.5-flash-lite",
+            },
+            id="gemini",
+        ),
+        pytest.param(
+            "responses",
+            {
+                "LLM_PROVIDER": "openai",
+                "LLM_BASE_URL": "https://api.openai.com/v1",
+                "LLM_MODEL": "gpt-6-luna",
+                "LLM_API": "responses",
+                "LLM_EXTRA_BODY": '{"reasoning": {"effort": "none"}}',
+            },
+            id="openai",
+        ),
+        pytest.param(
+            "chat_completions",
+            _ACME_ENV,
+            id="unknown-provider",
+        ),
+    ],
+)
+def test_generic_provider_send_message_end_to_end(monkeypatch, mocker, tmp_path, api, env):
+    """Any provider set by LLM_* alone, through the client the service builds (HTTP faked), returns the bound intent."""
+    clients = _prepare(monkeypatch, mocker, tmp_path, LLM_API_KEY="test-key", **env)
+    path, answers, format_of = _APIS[api]
+    answers = json.loads(json.dumps(answers))
+    if api == "chat_completions":
+        answers[0]["choices"][0]["message"]["tool_calls"][0]["extra_content"] = _SIGNATURE
+    requests: list[httpx2.Request] = []
+    remaining = iter(answers)
+
+    async def provider_api(_transport, request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(HTTP_200_OK, json=next(remaining), request=request)
+
+    mocker.patch.object(httpx2.AsyncHTTPTransport, "handle_async_request", provider_api)
+    app, _agent = build_app(Settings(_env_file=None), **clients)
+
+    task = _send_buy_prompt(app).json()["result"]["task"]
+
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert json.loads(task["artifacts"][0]["parts"][0]["text"]) == {
+        "prompt": "Can I buy 50 shares of AAPL?",
+        "evaluations": [
+            {
+                "action": {"name": "buy"},
+                "resource": {"type": "Stock", "id": "AAPL"},
+                "context": {"parameters": {"amount": 50}},
+                "subject": {"type": "Customer", "id": "test-subject"},
+            }
+        ],
+    }
+    url = env["LLM_BASE_URL"] + path.removeprefix("/v1")
+    assert [str(request.url) for request in requests] == [url, url]
+    assert requests[0].headers["Authorization"] == "Bearer test-key"
+    first, second = (json.loads(request.content) for request in requests)
+    assert first["model"] == env["LLM_MODEL"]
+    assert "temperature" not in first
+    assert format_of(first)["strict"] is False
+    assert list(format_of(first)["schema"]["properties"])[:2] == ["attack", "second_subject"]
+    # The skill body went back to the model as the tool's result.
+    assert "extract-intent" in json.dumps(second)
+    assert len(json.dumps(second)) > len(json.dumps(first))
+    if api == "chat_completions":
+        # Gemini rejects the second turn without it.
+        (tool_call,) = next(message["tool_calls"] for message in second["messages"] if message.get("tool_calls"))
+        assert tool_call["extra_content"] == _SIGNATURE
+    else:
+        assert [body["reasoning"] for body in (first, second)] == [{"effort": "none"}] * 2
+    record = json.loads(next((tmp_path / "audit").glob("audit-intent_agent-*.json")).read_text(encoding="utf-8"))
+    assert (record["outcome"], record["llm_provider"], record["llm_model"]) == (
+        "success",
+        env["LLM_PROVIDER"],
+        env["LLM_MODEL"],
+    )

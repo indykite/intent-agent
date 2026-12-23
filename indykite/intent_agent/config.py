@@ -2,13 +2,14 @@
 
 from ipaddress import IPv4Address
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import (
     Field,
     FilePath,
     HttpUrl,
     IPvAnyAddress,
+    Json,
     NonNegativeInt,
     PositiveFloat,
     PositiveInt,
@@ -19,11 +20,18 @@ from pydantic import (
 )
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from indykite.intent_agent.dependency_status import RESERVED_NAMES
+
 _Port = Annotated[int, Field(ge=1, le=65535)]
 _LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
-LlmProvider = Literal["gemini", "openai"]
-# The name OpenAI requires on a JSON-schema response format. The model sees it: not a setting.
-OPENAI_RESPONSE_FORMAT_NAME = "intent_extraction"
+# The code path that calls the LLM: Gemini's own client, or any endpoint set by LLM_BASE_URL.
+LlmAdapter = Literal["gemini", "generic"]
+_LlmApi = Literal["chat_completions", "responses"]
+_LlmResponseFormat = Literal["json_schema", "json_object", "none"]
+# What the agent itself puts in a request, so LLM_EXTRA_BODY can't replace it.
+_RESERVED_BODY_KEYS = frozenset(
+    {"model", "messages", "input", "tools", "tool_choice", "response_format", "text", "stream", "n"}
+)
 _AuditDelivery = Literal["file", "webhook"]
 _AuditHttpMethod = Literal["POST", "PUT"]
 _AuditHttpAuthType = Literal["mTLS", "no-auth", "api-key"]
@@ -51,15 +59,25 @@ class Settings(BaseSettings):
     intent_agent_name: str = "intent_agent"
     log_level: _LogLevel = "INFO"
 
-    llm_provider: LlmProvider = "gemini"
-    # Required when LLM_PROVIDER is `gemini`.
+    # Without LLM_BASE_URL: `gemini`, configured by the GEMINI_* settings below.
+    # With it: any name, used only as a label in logs, audit records, `/health` and eval reports.
+    llm_provider: str = Field(min_length=1, default="gemini")
+    # Any provider, by configuration alone: its OpenAI-compatible endpoint, version path included.
+    # Set, it takes precedence over the GEMINI_* settings.
+    llm_base_url: HttpUrl | None = None
+    # Optional: a self-hosted endpoint may take no key.
+    llm_api_key: SecretStr | None = Field(min_length=1, default=None)
+    # LLM_MODEL; named apart from `llm_model`, the model in use whichever way it is configured.
+    llm_endpoint_model: str | None = Field(min_length=1, default=None, validation_alias="LLM_MODEL")
+    llm_api: _LlmApi = "chat_completions"
+    # How the JSON answer is asked for. Less than `json_schema` leaves its shape to the skill's text
+    # and the validation loop, for an endpoint that takes no schema next to tools.
+    llm_response_format: _LlmResponseFormat = "json_schema"
+    # Extra request parameters as a JSON object, e.g. {"temperature": 0}.
+    llm_extra_body: Json[dict[str, Any]] | None = None
+    # Required without LLM_BASE_URL.
     gemini_api_key: SecretStr | None = Field(min_length=1, default=None)
     gemini_model: str = Field(min_length=1, default="gemini-3.5-flash-lite")
-    # Both required when LLM_PROVIDER is `openai`; the model has no default.
-    openai_api_key: SecretStr | None = Field(min_length=1, default=None)
-    openai_model: str | None = Field(min_length=1, default=None)
-    # An OpenAI-compatible endpoint (a proxy or gateway) to call instead of api.openai.com.
-    openai_base_url: HttpUrl | None = None
     # Bounds concurrent schema/policy fetches, not request concurrency.
     fetch_executor_max_workers: PositiveInt = 8
     tool_call_max_iterations: PositiveInt = 5
@@ -127,32 +145,58 @@ class Settings(BaseSettings):
 
     @property
     def llm_model(self) -> str:
-        """The configured LLM_PROVIDER's model, read from that provider's own setting (GEMINI_MODEL, OPENAI_MODEL).
+        """The model in use: LLM_MODEL with LLM_BASE_URL set, else GEMINI_MODEL."""
+        return self.gemini_model if self.llm_base_url is None else self.llm_endpoint_model or ""
 
-        Derived, not a setting: there is no LLM_MODEL variable.
-        """
-        models: dict[LlmProvider, str] = {"gemini": self.gemini_model, "openai": self.openai_model or ""}
-        return models[self.llm_provider]
+    @property
+    def llm_adapter(self) -> LlmAdapter:
+        """The code path that calls the LLM; `generic` whenever LLM_BASE_URL is set."""
+        return "gemini" if self.llm_base_url is None else "generic"
+
+    @field_validator("llm_provider")
+    @classmethod
+    def _reject_reserved_provider_name(cls, value: str) -> str:
+        """Reject a provider name that would share its `/health` check with another dependency."""
+        if value in RESERVED_NAMES:
+            message = f"LLM_PROVIDER must not be {value!r}, the name of another /health check"
+            raise ValueError(message)
+        return value
+
+    @field_validator("llm_extra_body")
+    @classmethod
+    def _reject_reserved_body_keys(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        """Reject an LLM_EXTRA_BODY that would replace a part of the request the agent builds."""
+        reserved = sorted(_RESERVED_BODY_KEYS.intersection(value or {}))
+        if reserved:
+            message = f"LLM_EXTRA_BODY must not set {', '.join(reserved)}"
+            raise ValueError(message)
+        return value
 
     @model_validator(mode="after")
-    def _require_llm_provider_api_key(self) -> "Settings":
-        """Reject an LLM_PROVIDER whose own API key is missing or blank."""
-        api_keys: dict[LlmProvider, tuple[str, SecretStr | None]] = {
-            "gemini": ("GEMINI_API_KEY", self.gemini_api_key),
-            "openai": ("OPENAI_API_KEY", self.openai_api_key),
-        }
-        env_var, api_key = api_keys[self.llm_provider]
-        # SecretStr isn't stripped by str_strip_whitespace, so catch a whitespace-only key here.
-        if api_key is None or not api_key.get_secret_value().strip():
-            message = f"{env_var} is required when LLM_PROVIDER is {self.llm_provider!r}"
+    def _require_generic_llm_config(self) -> "Settings":
+        """Reject a provider other than Gemini that the LLM_* settings don't fully describe."""
+        if self.llm_base_url is None:
+            if self.llm_provider != "gemini":
+                message = f"LLM_BASE_URL is required when LLM_PROVIDER is {self.llm_provider!r}"
+                raise ValueError(message)
+            return self
+        # The default would label another provider's calls `gemini` in the audit log.
+        if "llm_provider" not in self.model_fields_set:
+            message = "LLM_PROVIDER is required when LLM_BASE_URL is set"
+            raise ValueError(message)
+        if self.llm_endpoint_model is None:
+            message = "LLM_MODEL is required when LLM_BASE_URL is set"
             raise ValueError(message)
         return self
 
     @model_validator(mode="after")
-    def _require_openai_model(self) -> "Settings":
-        """Reject LLM_PROVIDER=openai with no OPENAI_MODEL - there is no default to fall back to."""
-        if self.llm_provider == "openai" and self.openai_model is None:
-            message = "OPENAI_MODEL is required when LLM_PROVIDER is 'openai'"
+    def _require_gemini_api_key(self) -> "Settings":
+        """Reject Gemini as the LLM provider without its API key."""
+        if self.llm_adapter != "gemini":
+            return self
+        # SecretStr isn't stripped by str_strip_whitespace, so catch a whitespace-only key here.
+        if self.gemini_api_key is None or not self.gemini_api_key.get_secret_value().strip():
+            message = "GEMINI_API_KEY is required when LLM_PROVIDER is 'gemini'"
             raise ValueError(message)
         return self
 

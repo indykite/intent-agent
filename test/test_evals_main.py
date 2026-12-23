@@ -58,9 +58,9 @@ def test_green_run_exits_zero_and_prints_the_report(suite, run_suite, capsys, ca
 
     assert status == 0
     out = capsys.readouterr().out
-    assert out.startswith("Golden eval suite - model gemini-3.5-flash-lite - 5/5 fixtures passed")
+    assert out.startswith("Golden eval suite - provider gemini - model gemini-3.5-flash-lite - 5/5 fixtures passed")
     assert out.endswith("Result: PASS\n")
-    assert "Running 5 fixture(s) against gemini-3.5-flash-lite (concurrency 1)" in caplog.text
+    assert "Running 5 fixture(s) against gemini gemini-3.5-flash-lite (concurrency 1)" in caplog.text
     assert "PASS single_intent_test_1 [single intent] outcome=success" in caplog.text
     _fixtures, settings = run_suite.await_args.args
     assert settings.gemini_model == "gemini-3.5-flash-lite"

@@ -105,15 +105,6 @@ def test_rejects_invalid_setting(monkeypatch, env_var, value):
         Settings(_env_file=None)
 
 
-def _set_openai_env(monkeypatch):
-    """Switch the baseline to the OpenAI provider, with no Gemini key."""
-    _set_baseline_env(monkeypatch)
-    monkeypatch.delenv("GEMINI_API_KEY")
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
-    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
-    monkeypatch.setenv("OPENAI_MODEL", "openai-test-model")
-
-
 def test_missing_provider_api_key_names_the_variable_and_the_provider(monkeypatch):
     _set_baseline_env(monkeypatch)
     monkeypatch.delenv("GEMINI_API_KEY")
@@ -127,40 +118,63 @@ def test_llm_model_is_the_configured_providers_model(monkeypatch):
     assert Settings(_env_file=None).llm_model == "gemini-3.1-flash-lite"
 
 
-def test_openai_provider_needs_no_gemini_key(monkeypatch):
-    _set_openai_env(monkeypatch)
+def _set_generic_env(monkeypatch, **env):
+    """Switch the baseline to a provider described by the LLM_* settings alone; a None unsets a variable."""
+    _set_baseline_env(monkeypatch)
+    monkeypatch.delenv("GEMINI_API_KEY")
+    generic = {
+        "LLM_PROVIDER": "acme",
+        "LLM_BASE_URL": "https://llm.acme.example/v1",
+        "LLM_API_KEY": "acme-test-key",
+        "LLM_MODEL": "acme-1",
+    }
+    for name, value in {**generic, **env}.items():
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+
+
+@pytest.mark.parametrize("provider", ["acme", "gemini", "openai"])
+def test_any_provider_is_configured_by_the_llm_settings_alone(monkeypatch, provider):
+    _set_generic_env(monkeypatch, LLM_PROVIDER=provider, LLM_EXTRA_BODY='{"temperature": 0}')
 
     settings = Settings(_env_file=None)
 
-    assert (settings.llm_provider, settings.llm_model) == ("openai", "openai-test-model")
-    assert settings.openai_base_url is None
-    assert "openai-test-key" not in repr(settings)
+    assert (settings.llm_adapter, settings.llm_provider, settings.llm_model) == ("generic", provider, "acme-1")
+    assert (settings.llm_api, settings.llm_response_format) == ("chat_completions", "json_schema")
+    assert settings.llm_extra_body == {"temperature": 0}
+    assert "acme-test-key" not in repr(settings)
 
 
-def test_gemini_provider_ignores_the_openai_settings(monkeypatch):
+def test_llm_model_variable_is_ignored_without_a_base_url(monkeypatch):
     _set_baseline_env(monkeypatch)
-    monkeypatch.setenv("OPENAI_MODEL", "openai-test-model")
+    monkeypatch.setenv("LLM_MODEL", "acme-1")
 
-    assert Settings(_env_file=None).llm_model == "gemini-3.5-flash-lite"
+    settings = Settings(_env_file=None)
+
+    assert (settings.llm_adapter, settings.llm_model) == ("gemini", "gemini-3.5-flash-lite")
 
 
 @pytest.mark.parametrize(
     ("env_var", "value", "message"),
     [
-        pytest.param("OPENAI_API_KEY", None, "OPENAI_API_KEY is required when LLM_PROVIDER is 'openai'", id="no_key"),
-        pytest.param("OPENAI_API_KEY", "   ", "openai_api_key", id="blank_key"),
-        pytest.param("OPENAI_MODEL", None, "OPENAI_MODEL is required when LLM_PROVIDER is 'openai'", id="no_model"),
-        pytest.param("OPENAI_MODEL", "   ", "openai_model", id="blank_model"),
-        pytest.param("OPENAI_BASE_URL", "not-a-url", "openai_base_url", id="malformed_base_url"),
-        pytest.param("OPENAI_BASE_URL", "ftp://proxy.example.com", "openai_base_url", id="non_http_base_url"),
+        pytest.param("LLM_BASE_URL", None, "LLM_BASE_URL is required when LLM_PROVIDER is 'acme'", id="no_base_url"),
+        pytest.param("LLM_BASE_URL", "ftp://llm.acme.example", "llm_base_url", id="non_http_base_url"),
+        pytest.param("LLM_BASE_URL", "llm.acme.example", "llm_base_url", id="malformed_base_url"),
+        pytest.param("LLM_PROVIDER", None, "LLM_PROVIDER is required when LLM_BASE_URL is set", id="no_provider"),
+        pytest.param("LLM_MODEL", None, "LLM_MODEL is required when LLM_BASE_URL is set", id="no_model"),
+        pytest.param("LLM_MODEL", "   ", "LLM_MODEL", id="blank_model"),
+        pytest.param("LLM_API_KEY", "   ", "llm_api_key", id="blank_key"),
+        pytest.param("LLM_PROVIDER", "redis", "the name of another /health check", id="reserved_provider"),
+        pytest.param("LLM_API", "grpc", "llm_api", id="unknown_api"),
+        pytest.param("LLM_RESPONSE_FORMAT", "xml", "llm_response_format", id="unknown_response_format"),
+        pytest.param("LLM_EXTRA_BODY", "{temperature: 0}", "llm_extra_body", id="malformed_extra_body"),
+        pytest.param("LLM_EXTRA_BODY", '{"tools": []}', "LLM_EXTRA_BODY must not set tools", id="reserved_extra_body"),
     ],
 )
-def test_rejects_invalid_openai_setting(monkeypatch, env_var, value, message):
-    _set_openai_env(monkeypatch)
-    if value is None:
-        monkeypatch.delenv(env_var)
-    else:
-        monkeypatch.setenv(env_var, value)
+def test_rejects_invalid_generic_llm_setting(monkeypatch, env_var, value, message):
+    _set_generic_env(monkeypatch, **{env_var: value})
     with pytest.raises(ValidationError, match=message):
         Settings(_env_file=None)
 

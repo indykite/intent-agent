@@ -28,7 +28,7 @@ from pathlib import Path
 from pydantic import ValidationError
 
 from evals.fixtures import FIXTURES_DIR, Fixture, FixtureError, load_fixtures
-from evals.report import build_report, render_markdown, render_text, to_json
+from evals.report import EvaluatedModel, build_report, render_markdown, render_text, to_json
 from evals.runner import (
     DEFAULT_CONCURRENCY,
     DEFAULT_LLM_TIMEOUT_SECONDS,
@@ -149,7 +149,11 @@ def main(argv: list[str]) -> int:
         return EXIT_USAGE
 
     logger.info(
-        "Running %d fixture(s) against %s (concurrency %d)", len(fixtures), settings.llm_model, args.concurrency
+        "Running %d fixture(s) against %s %s (concurrency %d)",
+        len(fixtures),
+        settings.llm_provider,
+        settings.llm_model,
+        args.concurrency,
     )
     results = asyncio.run(
         run_suite(
@@ -161,7 +165,7 @@ def main(argv: list[str]) -> int:
     )
     report = build_report(
         results,
-        model=settings.llm_model,
+        model=EvaluatedModel(settings.llm_provider, settings.llm_model),
         min_correctness=args.min_correctness,
         max_p95_latency=args.max_p95_latency,
         full_suite=args.only is None,

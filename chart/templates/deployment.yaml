@@ -1,6 +1,7 @@
 {{- include "service.validateCacheBackend" . }}
 {{- include "service.validateRedisConfig" . }}
 {{- include "service.validateTimeouts" . }}
+{{- include "service.validateLlmProvider" . }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -67,6 +68,26 @@ spec:
               value: {{ .Values.app.logLevel | quote }}
             - name: GEMINI_MODEL
               value: {{ .Values.app.geminiModel | quote }}
+            {{- range $name, $value := dict
+              "LLM_PROVIDER" .Values.app.llmProvider
+              "LLM_BASE_URL" .Values.app.llmBaseUrl
+              "LLM_MODEL" .Values.app.llmModel
+              "LLM_API" .Values.app.llmApi
+              "LLM_RESPONSE_FORMAT" .Values.app.llmResponseFormat
+              "LLM_EXTRA_BODY" .Values.app.llmExtraBody
+            }}
+            {{- if $value }}
+            - name: {{ $name }}
+              value: {{ $value | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.app.llmApiKeySecretRef.name }}
+            - name: LLM_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.app.llmApiKeySecretRef.name }}
+                  key: {{ .Values.app.llmApiKeySecretRef.key }}
+            {{- end }}
             - name: FETCH_EXECUTOR_MAX_WORKERS
               value: {{ .Values.app.fetchExecutorMaxWorkers | int64 | quote }}
             - name: TOOL_CALL_MAX_ITERATIONS
@@ -165,6 +186,9 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.app.geminiApiKeySecretRef.name }}
                   key: {{ .Values.app.geminiApiKeySecretRef.key }}
+                  {{- if eq (include "service.usesOtherLlmProvider" .) "true" }}
+                  optional: true
+                  {{- end }}
             - name: INTROSPECT_CLIENT_SECRET
               valueFrom:
                 secretKeyRef:

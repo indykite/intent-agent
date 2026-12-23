@@ -169,25 +169,29 @@ package. Actual code always goes in sibling module (`config.py`, `agent.py`, a `
 These modules carry whole service:
 
 - **`config.py`** — `Settings(BaseSettings)` single source of runtime config, loaded from
-  environment or `.env`. The configured `llm_provider`'s API key (`gemini_api_key`, or
-  `openai_api_key` plus `openai_model`, which has no default) is required, so constructing `Settings()` fails fast (`pydantic.ValidationError`) if missing — startup gate,
+  environment or `.env`. The LLM's settings (`gemini_api_key`, or with
+  `LLM_BASE_URL` set `LLM_PROVIDER` and `LLM_MODEL`) are required, so constructing `Settings()` fails fast (`pydantic.ValidationError`) if missing — startup gate,
   not runtime check. New config =
   typed field here; don't reach for `os.getenv` elsewhere.
 - **`agent.py`** — the extraction pipeline: `IntentAgent` class (owns LLM, discovered skills,
   schema cache, tool bindings, tool-call loop, validation retries), plus the `RequestSubject` it
   takes and the `ExtractionResult` it returns. Delegates skill discovery to `skills.py`, schema
   fetch/cache to `schema.py`'s `SchemaClient`. Knows nothing of A2A transport or auditing.
-- **`llm.py`** — the LLM provider seam (`LLM_PROVIDER`: `gemini`, the default, or `openai`):
+- **`llm.py`** — the LLM provider seam (`Settings.llm_adapter`: `gemini`, the default, or `generic`
+  whenever `LLM_BASE_URL` is set):
   `build_chat_model(settings)` builds the provider's chat model, `bind_structured_output` binds a
   request's tools and structured-output schema the way it expects, `is_timeout` and
   `without_provider_text` classify its errors for `agent._invoke_llm` (a client timeout becomes
   `llm_timeout_error`; an OpenAI error is raised as `errors.LlmProviderError`, class and status
   only, because its text quotes part of the API key and the executor returns an error's text).
-  OpenAI specifics: non-strict response schema (strict can't express the free-form
-  `context.parameters`/`qualifiers`), strict tools, no temperature, no client retries.
-  `/health` has no OpenAI check yet; the `gemini` check is `disabled` under another provider.
-  A new provider is an entry in `_PROVIDERS` plus its key/model fields in `config.py`
-  (`_require_llm_provider_api_key`, `Settings.llm_model`) - not a change to `agent.py`.
+  `generic` specifics: non-strict response schema (strict can't express the free-form
+  `context.parameters`/`qualifiers`), no temperature, no client retries.
+  Its calls are recorded for `/health` under the `llm_provider` name.
+  A new provider is configuration, not code: `generic` calls any OpenAI-compatible endpoint from the
+  `LLM_*` settings alone (`LLM_PROVIDER` is then just a label). A provider's quirk becomes a neutral
+  `LLM_*` option or behaviour there, never a check on its name; e.g. `_CompatibleChatModel` returns
+  a tool call's non-standard fields as received, which Gemini's endpoint requires. The `GEMINI_*`
+  settings and their adapter stay for existing deployments.
 - **`executor.py`** — the A2A leg: `IntentExecutor` reads `subject_type`/`subject_id` off the
   message metadata, runs `IntentAgent.run_extraction`, emits the task events, and audits every
   request exactly once (`_RequestAudit`). Depends on `agent.py`, never the other way round.
@@ -239,14 +243,15 @@ These modules carry whole service:
   `build_agent_card`'s card): an HTTP auth `security_schemes` entry naming `EXPECTED_TOKEN_AUDIENCE`
   plus a matching `security_requirements`. The challenge and the card share `_BEARER_AUTH_SCHEME`.
 - **`dependency_status.py`** — `DependencyStatus`, the thread-safe store of each outside
-  dependency's latest outcome (`ikg`, `token_introspection`, `gemini`, `audit_webhook`/`audit_file`,
+  dependency's latest outcome (`ikg`, `token_introspection`, the configured `llm_provider`'s name, `audit_webhook`/`audit_file`,
   `redis`, plus the `schema` state and hash). The real calls record into it (`SchemaClient`,
   `PolicyClient`, `BearerAuthMiddleware`, the LLM call, the audit senders), as `traffic`;
   `startup_calls()` labels the schema preload's records `startup`. Failure details are a status
   code or exception class only (`describe_failure`), never a body or a URL.
 - **`health.py`** — `HealthChecker`: `report()` builds the `/health` body (version, schema state,
   one check per dependency, `disabled` for an unused audit sink or Redis) from `DependencyStatus`
-  alone, no I/O; `probe_all()` runs once at startup and probes, in parallel under
+  alone, no I/O - the LLM's check is named after the configured provider and no other provider has
+  one; `probe_all()` runs once at startup and probes, in parallel under
   `HEALTH_CHECK_TIMEOUT_SECONDS`, only the dependencies nothing has recorded yet.
 - **`__main__.py`** — process entrypoint (`python -m indykite.intent_agent`). Wires `Settings()`,
   calls `build_app`, seeds the health state with `HealthChecker.probe_all`, starts the

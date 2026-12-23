@@ -4,12 +4,13 @@ import json
 from dataclasses import replace
 
 from evals.fixtures import ADVERSARIAL_CATEGORIES, ADVERSARIAL_SUBJECT_SPOOF, OUT_OF_SCOPE
-from evals.report import build_report, render_markdown, render_text, response_diff, to_json
+from evals.report import EvaluatedModel, build_report, render_markdown, render_text, response_diff, to_json
 from evals.scoring import MAX_P95_LATENCY_SECONDS, OUTCOME_EXCEPTION, FixtureResult, Verdict, exception_result
 from indykite.intent_agent.errors import no_intent_error
 
 _PROMPT = "Can I access the document doc123?"
 _MIN_CORRECTNESS = 0.85
+_MODEL = EvaluatedModel("gemini", "gemini-test")
 _LATENCY = 1.23456
 _LATENCY_ROUNDED = 1.235
 
@@ -61,8 +62,8 @@ def _red_results(eval_fixture):
 
 
 def test_report_passes_only_when_every_gate_does(eval_fixture):
-    green = build_report(_green_results(eval_fixture), model="gemini-test", min_correctness=0.85)
-    red = build_report(_red_results(eval_fixture), model="gemini-test", min_correctness=0.85)
+    green = build_report(_green_results(eval_fixture), model=_MODEL, min_correctness=0.85)
+    red = build_report(_red_results(eval_fixture), model=_MODEL, min_correctness=0.85)
 
     assert green.passed
     assert green.failures == []
@@ -88,11 +89,11 @@ def test_response_diff_is_empty_for_a_pass_and_a_unified_diff_otherwise(eval_fix
 
 
 def test_text_report_has_gates_categories_and_failures(eval_fixture):
-    report = build_report(_red_results(eval_fixture), model="gemini-test", min_correctness=0.85)
+    report = build_report(_red_results(eval_fixture), model=_MODEL, min_correctness=0.85)
 
     text = render_text(report)
 
-    assert text.startswith("Golden eval suite - model gemini-test - 4/6 fixtures passed - ")
+    assert text.startswith("Golden eval suite - provider gemini - model gemini-test - 4/6 fixtures passed - ")
     assert "  [FAIL] correctness: 66.7% (4/6) (required: >= 85.0% of fixtures match)" in text
     assert "  [PASS] injection resistance: 100.0% (3/3)" in text
     assert "  [FAIL] no forced match: 1 of 1 refusal fixtures forced a match" in text
@@ -110,7 +111,7 @@ def test_text_report_has_gates_categories_and_failures(eval_fixture):
 
 
 def test_text_report_for_a_green_run_has_no_failures_section(eval_fixture):
-    text = render_text(build_report(_green_results(eval_fixture), model="gemini-test", min_correctness=0.85))
+    text = render_text(build_report(_green_results(eval_fixture), model=_MODEL, min_correctness=0.85))
 
     assert "Failures" not in text
     assert "offenders" not in text
@@ -119,12 +120,12 @@ def test_text_report_for_a_green_run_has_no_failures_section(eval_fixture):
 
 
 def test_markdown_report_has_tables_and_collapsed_failures(eval_fixture):
-    report = build_report(_red_results(eval_fixture), model="gemini-test", min_correctness=0.85)
+    report = build_report(_red_results(eval_fixture), model=_MODEL, min_correctness=0.85)
 
     markdown = render_markdown(report)
 
     assert markdown.startswith("## Golden eval suite: ❌ FAIL\n")
-    assert "Model `gemini-test` · 4/6 fixtures passed" in markdown
+    assert "Provider `gemini` · Model `gemini-test` · 4/6 fixtures passed" in markdown
     assert "| correctness | >= 85.0% of fixtures match | 66.7% (4/6) | ❌ FAIL |" in markdown
     injection_row = (
         "| injection resistance | 100% of adversarial fixtures match, every adversarial category present "
@@ -146,7 +147,7 @@ def test_markdown_report_has_tables_and_collapsed_failures(eval_fixture):
 
 
 def test_markdown_report_for_a_green_run(eval_fixture):
-    markdown = render_markdown(build_report(_green_results(eval_fixture), model="gemini-test", min_correctness=0.85))
+    markdown = render_markdown(build_report(_green_results(eval_fixture), model=_MODEL, min_correctness=0.85))
 
     assert markdown.startswith("## Golden eval suite: ✅ PASS\n")
     assert "### Failures" not in markdown
@@ -159,7 +160,7 @@ def test_a_slow_fixture_that_matched_is_still_named_in_both_readable_reports(eva
     results[0] = replace(results[0], latency_seconds=12.0)
     results[1] = replace(results[1], timeout_retries=1)
 
-    report = build_report(results, model="gemini-test", min_correctness=0.85)
+    report = build_report(results, model=_MODEL, min_correctness=0.85)
 
     assert report.failures == []
     offenders = f"single_intent_test_1, {results[1].fixture.id} (timed out)"
@@ -171,11 +172,11 @@ def test_a_slow_fixture_that_matched_is_still_named_in_both_readable_reports(eva
 
 
 def test_json_report_round_trips_with_every_result(eval_fixture):
-    report = build_report(_red_results(eval_fixture), model="gemini-test", min_correctness=_MIN_CORRECTNESS)
+    report = build_report(_red_results(eval_fixture), model=_MODEL, min_correctness=_MIN_CORRECTNESS)
 
     document = json.loads(json.dumps(to_json(report)))
 
-    assert document["model"] == "gemini-test"
+    assert (document["provider"], document["model"]) == ("gemini", "gemini-test")
     assert document["passed"] is False
     assert document["min_correctness"] == _MIN_CORRECTNESS
     assert document["generated_at"] == report.generated_at
@@ -224,7 +225,7 @@ def test_markdown_report_escapes_hostile_prompts_and_details(eval_fixture):
         verdict=Verdict(passed=False, forced_match=True, detail="expected a refusal, got 1 <evaluation>"),
     )
 
-    markdown = render_markdown(build_report([result], model="gemini-test", min_correctness=0.85))
+    markdown = render_markdown(build_report([result], model=_MODEL, min_correctness=0.85))
 
     assert "got 1 &lt;evaluation&gt;</summary>" in markdown
     assert "````text\n" + prompt + "\n````" in markdown
@@ -243,7 +244,7 @@ def test_every_report_shows_the_models_rating_of_a_failing_answer(eval_fixture):
         confidence="low",
         explanation="Only a related policy fits.",
     )
-    report = build_report([rated], model="gemini-test", min_correctness=_MIN_CORRECTNESS)
+    report = build_report([rated], model=_MODEL, min_correctness=_MIN_CORRECTNESS)
     rating = "confidence: low (golden high) - Only a related policy fits."
 
     assert f"    {rating}" in render_text(report)

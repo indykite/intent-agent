@@ -23,7 +23,7 @@ from indykite.intent_agent import llm as llm_provider
 from indykite.intent_agent import skills
 from indykite.intent_agent.audit.message import Outcome, policy_version, schema_version
 from indykite.intent_agent.config import Settings
-from indykite.intent_agent.dependency_status import GEMINI, SCHEMA, DependencyStatus, describe_failure, startup_calls
+from indykite.intent_agent.dependency_status import SCHEMA, DependencyStatus, describe_failure, startup_calls
 from indykite.intent_agent.errors import (
     IntentValidationError,
     SubjectTypeMismatchError,
@@ -614,7 +614,7 @@ class IntentAgent:
         policies = policy_context.policies
         tools = self._build_tools(schema, policies, policy_fetch_failed=policy_context.fetch_failed)
         llm_with_tools = llm_provider.bind_structured_output(
-            self.settings.llm_provider, self._llm, tools, build_input_schema(schema, policies)
+            self.settings, self._llm, tools, build_input_schema(schema, policies)
         )
         return llm_with_tools, _RequestContext(tools=tools, policy_context=policy_context, schema=schema)
 
@@ -702,14 +702,14 @@ class IntentAgent:
             async with asyncio.timeout(self.settings.llm_timeout_seconds):
                 response = await llm.ainvoke(messages)
         except Exception as exc:
-            self.dependency_status.record_error(GEMINI, describe_failure(exc))
-            if llm_provider.is_timeout(self.settings.llm_provider, exc):
+            self.dependency_status.record_error(self.settings.llm_provider, describe_failure(exc))
+            if llm_provider.is_timeout(self.settings, exc):
                 raise TimeoutError from exc
-            safe_exc = llm_provider.without_provider_text(self.settings.llm_provider, exc)
+            safe_exc = llm_provider.without_provider_text(self.settings, exc)
             if safe_exc is exc:
                 raise
             raise safe_exc from exc
-        self.dependency_status.record_ok(GEMINI)
+        self.dependency_status.record_ok(self.settings.llm_provider)
         return response
 
     async def _run_tool_call_loop(

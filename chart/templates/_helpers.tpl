@@ -69,6 +69,48 @@ Service ports/probes and silently sharing one port hides misconfiguration.
 {{- end }}
 
 {{/*
+"true" when an LLM other than the built-in Gemini client is configured (a base URL, or another
+provider name), by the app.llm* values or by the same variables in app.env, so that the Gemini
+key's secret may be missing.
+*/}}
+{{- define "service.usesOtherLlmProvider" -}}
+{{- $env := .Values.app.env | default dict }}
+{{- $provider := .Values.app.llmProvider | default (get $env "LLM_PROVIDER") | default "gemini" }}
+{{- if or .Values.app.llmBaseUrl (get $env "LLM_BASE_URL") (ne $provider "gemini") -}}
+true
+{{- end }}
+{{- end }}
+
+{{/*
+Fail fast on app.llm* combinations that config.py's Settings rejects at app startup, or would
+silently ignore (LLM_MODEL and the like without LLM_BASE_URL).
+*/}}
+{{- define "service.validateLlmProvider" -}}
+{{- $app := .Values.app }}
+{{- $env := $app.env | default dict }}
+{{- if ne (empty $app.llmApiKeySecretRef.name) (empty $app.llmApiKeySecretRef.key) }}
+{{- fail "app.llmApiKeySecretRef.name and app.llmApiKeySecretRef.key must be set together" }}
+{{- end }}
+{{- range $value, $name := dict "llmProvider" "LLM_PROVIDER" "llmBaseUrl" "LLM_BASE_URL" "llmModel" "LLM_MODEL" "llmApi" "LLM_API" "llmResponseFormat" "LLM_RESPONSE_FORMAT" "llmExtraBody" "LLM_EXTRA_BODY" }}
+{{- if and (get $app $value) (hasKey $env $name) }}
+{{- fail (printf "%s is set by both app.%s and app.env - keep one" $name $value) }}
+{{- end }}
+{{- end }}
+{{- if $app.llmBaseUrl }}
+{{- if not (and $app.llmProvider $app.llmModel) }}
+{{- fail "app.llmProvider and app.llmModel are required when app.llmBaseUrl is set" }}
+{{- end }}
+{{- else if not (get $env "LLM_BASE_URL") }}
+{{- if or $app.llmModel $app.llmApi $app.llmResponseFormat $app.llmExtraBody $app.llmApiKeySecretRef.name }}
+{{- fail "app.llmBaseUrl is required when another app.llm* provider value is set" }}
+{{- end }}
+{{- if ne ($app.llmProvider | default "gemini") "gemini" }}
+{{- fail (printf "app.llmBaseUrl is required when app.llmProvider is %q" $app.llmProvider) }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 Fail fast if app.llmTimeoutSeconds, app.schemaFetchTimeoutSeconds or app.policyFetchTimeoutSeconds
 exceeds app.requestTimeoutSeconds - mirrors config.py's Settings._reject_llm_timeout_over_request_
 timeout and ._reject_fetch_timeouts_over_request_timeout, which reject the same combinations at

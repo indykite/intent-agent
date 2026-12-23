@@ -32,7 +32,8 @@ uv run python -m evals --only 'adversarial_*'           # a subset, by fixture i
 uv run python -m evals --concurrency 4 --json out.json  # faster; the JSON has every response
 ```
 
-It reads `.env` like the service does. `GEMINI_API_KEY` is the only setting the suite needs a real value for, but
+It reads `.env` like the service does, so it evaluates whichever LLM provider is configured there. The
+provider's own settings (`GEMINI_API_KEY` by default) are the only ones the suite needs real values for, but
 the CLI still constructs the service's `Settings`, so the other required values (platform URL and
 agent key, introspection, audit delivery) must be present too - any placeholder works, see the
 CI workflow for a set. `GEMINI_MODEL` and `VALIDATION_MAX_RETRIES` are deliberately *not*
@@ -114,7 +115,8 @@ skill, the policies or the model change.
 service code (`indykite/`: skill content, the `input_schema` derivation, the LLM model/provider
 config, the schema and policy loaders, the pipeline modules), the dependency pins
 (`pyproject.toml`, `uv.lock`), `evals/` or the workflow itself, on every push to `master` touching the same
-paths, and on demand (`workflow_dispatch`). Release-please's version bump in
+paths, and on demand (`workflow_dispatch`), which also evaluates another LLM provider next to
+Gemini when repository variables configure one (see the comment at the top of the workflow). Release-please's version bump in
 `indykite/intent_agent/version.py` and `chart/Chart.yaml` alone doesn't count, on PRs or on `master`.
 Its `golden-evals` check is meant to be required: every PR reports it, and a small `changes` job skips the suite
 (skipped counts as passing) when the PR touches none of those files, so unrelated PRs make no
