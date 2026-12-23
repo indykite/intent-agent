@@ -115,8 +115,8 @@ skill, the policies or the model change.
 service code (`indykite/`: skill content, the `input_schema` derivation, the LLM model/provider
 config, the schema and policy loaders, the pipeline modules), the dependency pins
 (`pyproject.toml`, `uv.lock`), `evals/` or the workflow itself, on every push to `master` touching the same
-paths, and on demand (`workflow_dispatch`), where repository variables can select another LLM provider
-(see the comment at the top of the workflow). Release-please's version bump in
+paths, and on demand (`workflow_dispatch`), which also evaluates another LLM provider next to
+Gemini when repository variables configure one (see the comment at the top of the workflow). Release-please's version bump in
 `indykite/intent_agent/version.py` and `chart/Chart.yaml` alone doesn't count, on PRs or on `master`.
 Its `golden-evals` check is meant to be required: every PR reports it, and a small `changes` job skips the suite
 (skipped counts as passing) when the PR touches none of those files, so unrelated PRs make no
