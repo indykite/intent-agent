@@ -7,7 +7,6 @@ from indykite.intent_agent.config import Settings
 from indykite.intent_agent.dependency_status import (
     AUDIT_FILE,
     AUDIT_WEBHOOK,
-    GEMINI,
     IKG,
     INTROSPECTION,
     REDIS,
@@ -16,6 +15,8 @@ from indykite.intent_agent.dependency_status import (
 )
 from indykite.intent_agent.health import DISABLED, HealthChecker
 from indykite.intent_agent.version import __version__
+
+GEMINI = "gemini"
 
 
 @pytest.fixture
@@ -99,22 +100,95 @@ def test_latest_call_wins(settings):
     assert "detail" not in checker.report()["checks"][GEMINI]
 
 
-def test_gemini_check_is_disabled_and_never_probed_under_another_provider(mocker, baseline_env, monkeypatch):
+_GENERIC_ENV = {
+    "LLM_PROVIDER": "acme",
+    "LLM_BASE_URL": "https://llm.acme.example/v1",
+    "LLM_API_KEY": "test-llm-key",
+    "LLM_MODEL": "acme/one",
+}
+
+
+def _probe_llm(mocker, baseline_env, monkeypatch, env, answers):
+    """Run the startup probes under `env`; the LLM host gives `answers` in turn. Returns (checker, LLM requests)."""
     baseline_env()
-    monkeypatch.delenv("GEMINI_API_KEY")
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
-    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
-    monkeypatch.setenv("OPENAI_MODEL", "openai-test-model")
-    requested_hosts = []
-    _route(mocker, lambda request: requested_hosts.append(request.url.host) or _all_ok(request))
-    status = DependencyStatus()
-    checker = HealthChecker(Settings(_env_file=None), status)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    others = {"ikg.example.com", "idp.example.com"}
+    requests = []
+    remaining = iter(answers)
 
+    def handler(request):
+        if request.url.host in others:
+            return _all_ok(request)
+        requests.append(request)
+        return next(remaining)
+
+    _route(mocker, handler)
+    checker = HealthChecker(Settings(_env_file=None), DependencyStatus())
     asyncio.run(checker.probe_all())
+    return checker, requests
 
-    assert "generativelanguage.googleapis.com" not in requested_hosts
-    assert status.get(GEMINI) is None
-    assert checker.report()["checks"][GEMINI] == {"status": "disabled"}
+
+@pytest.mark.parametrize(
+    ("env", "url"),
+    [
+        pytest.param(_GENERIC_ENV, "https://llm.acme.example/v1/models/acme%2Fone", id="generic"),
+        pytest.param(
+            {**_GENERIC_ENV, "LLM_BASE_URL": "https://llm.acme.example/v1/"},
+            "https://llm.acme.example/v1/models/acme%2Fone",
+            id="trailing-slash",
+        ),
+        pytest.param(
+            {**_GENERIC_ENV, "LLM_PROVIDER": "gemini"},
+            "https://llm.acme.example/v1/models/acme%2Fone",
+            id="gemini-through-the-generic-settings",
+        ),
+    ],
+)
+def test_only_the_configured_provider_is_probed_and_reported(mocker, baseline_env, monkeypatch, env, url):
+    """One metadata read, under the provider's name; the Gemini key in the environment changes nothing."""
+    checker, requests = _probe_llm(mocker, baseline_env, monkeypatch, env, [httpx2.Response(200, json={"id": "m"})])
+
+    assert [(request.method, str(request.url)) for request in requests] == [("GET", url)]
+    assert requests[0].headers["Authorization"] == "Bearer test-llm-key"
+    checks = checker.report()["checks"]
+    assert set(checks) == {env["LLM_PROVIDER"], IKG, INTROSPECTION, AUDIT_FILE, AUDIT_WEBHOOK, REDIS}
+    assert (checks[env["LLM_PROVIDER"]]["status"], checks[env["LLM_PROVIDER"]]["source"]) == ("ok", "startup")
+
+
+def test_generic_probe_sends_no_authorization_without_a_key(mocker, baseline_env, monkeypatch):
+    env = {name: value for name, value in _GENERIC_ENV.items() if name != "LLM_API_KEY"}
+
+    _checker, requests = _probe_llm(mocker, baseline_env, monkeypatch, env, [httpx2.Response(200, json={"id": "m"})])
+
+    assert "Authorization" not in requests[0].headers
+
+
+@pytest.mark.parametrize(
+    ("answers", "expected"),
+    [
+        pytest.param([httpx2.Response(401)], ("error", "API key rejected (401)"), id="bad-key"),
+        pytest.param([httpx2.Response(503)], ("error", "unexpected status 503"), id="unavailable"),
+        pytest.param([httpx2.Response(200, text="<html>")], ("error", "response is not model metadata"), id="html"),
+        pytest.param(
+            [httpx2.Response(404), httpx2.Response(200, json={"data": [{"id": "acme/one"}]})],
+            ("ok", None),
+            id="only-in-the-list",
+        ),
+        pytest.param(
+            [httpx2.Response(404), httpx2.Response(200, json={"data": [{"id": "acme/two"}]})],
+            ("error", "model 'acme/one' not found"),
+            id="unknown-model",
+        ),
+        pytest.param([httpx2.Response(404), httpx2.Response(404)], ("unknown", None), id="no-metadata-routes"),
+    ],
+)
+def test_generic_probe_outcomes(mocker, baseline_env, monkeypatch, answers, expected):
+    checker, _requests = _probe_llm(mocker, baseline_env, monkeypatch, _GENERIC_ENV, answers)
+
+    check = checker.report()["checks"]["acme"]
+
+    assert (check["status"], check.get("detail")) == expected
 
 
 def test_schema_error_is_degraded(settings):

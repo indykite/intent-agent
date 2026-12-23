@@ -16,7 +16,7 @@ from indykite.intent_agent.agent import IntentAgent, RequestSubject, _policy_blo
 from indykite.intent_agent.app import build_app
 from indykite.intent_agent.audit.message import Outcome, schema_version
 from indykite.intent_agent.config import Settings
-from indykite.intent_agent.dependency_status import GEMINI, IKG, SCHEMA, DependencyStatus
+from indykite.intent_agent.dependency_status import IKG, SCHEMA, DependencyStatus
 from indykite.intent_agent.errors import (
     LlmProviderError,
     llm_timeout_error,
@@ -768,15 +768,15 @@ def _openai_error(error_class, status):
     return error_class(_OPENAI_ERROR_TEXT, response=httpx2.Response(status, request=request), body=None)
 
 
-def test_run_extraction_returns_timeout_error_when_the_openai_client_times_out(monkeypatch, mocker):
+def test_run_extraction_returns_timeout_error_when_the_generic_client_times_out(monkeypatch, mocker):
     """The OpenAI client's own timeout is the same llm_timeout_error as LLM_TIMEOUT_SECONDS running out."""
     agent, mock_ainvoke = _agent_with_responses(
         monkeypatch,
         mocker,
         [_openai_error(openai.APITimeoutError, None)],
-        LLM_PROVIDER="openai",
-        OPENAI_API_KEY="openai-test-key",
-        OPENAI_MODEL="openai-test-model",
+        LLM_PROVIDER="acme",
+        LLM_BASE_URL="https://llm.acme.example/v1",
+        LLM_MODEL="acme-1",
     )
 
     result = asyncio.run(agent.run_extraction("rent kitt", RequestSubject(id="user-1", type="Customer")))
@@ -794,24 +794,25 @@ def test_run_extraction_returns_timeout_error_when_the_openai_client_times_out(m
         pytest.param(openai.InternalServerError, 503, id="provider-outage"),
     ],
 )
-def test_run_extraction_raises_an_openai_error_without_the_providers_text(monkeypatch, mocker, error_class, status):
+def test_run_extraction_raises_a_generic_providers_error_without_its_text(monkeypatch, mocker, error_class, status):
     """Raised to the executor like a Gemini failure, but naming only the error class and status."""
     agent, _mock_ainvoke = _agent_with_responses(
         monkeypatch,
         mocker,
         [_openai_error(error_class, status)],
-        LLM_PROVIDER="openai",
-        OPENAI_API_KEY="openai-test-key",
-        OPENAI_MODEL="openai-test-model",
+        LLM_PROVIDER="acme",
+        LLM_BASE_URL="https://llm.acme.example/v1",
+        LLM_MODEL="acme-1",
     )
 
     with pytest.raises(LlmProviderError) as raised:
         asyncio.run(agent.run_extraction("rent kitt", RequestSubject(id="user-1", type="Customer")))
 
-    assert str(raised.value) == f"openai call failed: {error_class.__name__} (status {status})"
+    assert str(raised.value) == f"acme call failed: {error_class.__name__} (status {status})"
     assert isinstance(raised.value.__cause__, error_class)
 
-    assert agent.dependency_status.get(GEMINI).detail == error_class.__name__
+    assert agent.dependency_status.get("acme").detail == error_class.__name__
+    assert agent.dependency_status.get("gemini") is None
 
 
 def test_run_extraction_enforces_request_deadline_across_calls(monkeypatch, mocker, caplog):
@@ -1196,10 +1197,10 @@ def test_llm_calls_record_gemini_state(monkeypatch, mocker):
 
     with pytest.raises(ConnectionError):
         asyncio.run(agent._invoke_llm(llm, []))
-    assert (status.get(GEMINI).status, status.get(GEMINI).detail) == ("error", "ConnectionError")
+    assert (status.get("gemini").status, status.get("gemini").detail) == ("error", "ConnectionError")
 
     asyncio.run(agent._invoke_llm(llm, []))
-    assert status.get(GEMINI).status == "ok"
+    assert status.get("gemini").status == "ok"
 
 
 @pytest.mark.parametrize(

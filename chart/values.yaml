@@ -31,6 +31,22 @@ app:
   logLevel: "INFO" # LOG_LEVEL
 
   geminiModel: "gemini-3.5-flash-lite" # GEMINI_MODEL
+
+  # Any other LLM provider, by its OpenAI-compatible endpoint. All blank (the default) uses Gemini
+  # with geminiModel and geminiApiKeySecretRef. With llmBaseUrl set, llmProvider and llmModel are
+  # required and the Gemini settings are not used; see README.md, "Using another LLM provider".
+  # Such a provider usually needs longer llmTimeoutSeconds / requestTimeoutSeconds than the defaults.
+  llmProvider: "" # LLM_PROVIDER - any name, used as a label in logs, audit records and /health
+  llmBaseUrl: "" # LLM_BASE_URL - e.g. "https://api.openai.com/v1", version path included
+  llmModel: "" # LLM_MODEL
+  llmApi: "" # LLM_API - "chat_completions" (the default) or "responses"
+  llmResponseFormat: "" # LLM_RESPONSE_FORMAT - "json_schema" (the default), "json_object" or "none"
+  llmExtraBody: "" # LLM_EXTRA_BODY - a JSON object as a string, e.g. '{"reasoning": {"effort": "low"}}'
+  # LLM_API_KEY - leave blank for an endpoint that takes no key.
+  llmApiKeySecretRef:
+    name: ""
+    key: ""
+
   # Size of the dedicated schema/policy-fetch thread pool, not a request-concurrency limit -
   # see config.py's Settings.fetch_executor_max_workers.
   fetchExecutorMaxWorkers: 8 # FETCH_EXECUTOR_MAX_WORKERS
@@ -101,7 +117,8 @@ app:
   auditHttpMtlsCertificateFilePath: ""
   auditHttpMtlsPrivateKeyPath: ""
 
-  # GEMINI_API_KEY - required, no default in Settings.
+  # GEMINI_API_KEY - required, no default in Settings, unless another LLM provider is
+  # configured (llmBaseUrl, or an llmProvider other than "gemini"): the secret may then be missing.
   geminiApiKeySecretRef:
     name: "intent-agent-secrets"
     key: "GEMINI_API_KEY"

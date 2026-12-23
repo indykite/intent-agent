@@ -75,6 +75,48 @@
           "type": "string",
           "minLength": 1
         },
+        "llmProvider": {
+          "type": "string"
+        },
+        "llmBaseUrl": {
+          "type": "string",
+          "pattern": "^(https?://.+)?$"
+        },
+        "llmModel": {
+          "type": "string"
+        },
+        "llmApi": {
+          "type": "string",
+          "enum": [
+            "",
+            "chat_completions",
+            "responses"
+          ]
+        },
+        "llmResponseFormat": {
+          "type": "string",
+          "enum": [
+            "",
+            "json_schema",
+            "json_object",
+            "none"
+          ]
+        },
+        "llmExtraBody": {
+          "type": "string"
+        },
+        "llmApiKeySecretRef": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "key": {
+              "type": "string"
+            }
+          }
+        },
         "fetchExecutorMaxWorkers": {
           "type": "integer",
           "minimum": 1

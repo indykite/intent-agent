@@ -13,6 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 from http import HTTPStatus
 from typing import Any
+from urllib.parse import quote
 
 import httpx2
 from redis.asyncio import Redis
@@ -23,7 +24,6 @@ from indykite.intent_agent.config import Settings
 from indykite.intent_agent.dependency_status import (
     AUDIT_FILE,
     AUDIT_WEBHOOK,
-    GEMINI,
     IKG,
     INTROSPECTION,
     OK,
@@ -45,8 +45,32 @@ class _ProbeFailedError(Exception):
     """A dependency answered, or didn't, in a way that means it is not usable."""
 
 
+class _ProbeInconclusiveError(Exception):
+    """A dependency answered, but offers nothing that tells whether it is usable: its state stays unknown."""
+
+
 def _unexpected_status(status: int) -> _ProbeFailedError:
     return _ProbeFailedError(f"unexpected status {status}")
+
+
+_NO_SUCH_ROUTE_OR_MODEL = frozenset({HTTPStatus.NOT_FOUND, HTTPStatus.METHOD_NOT_ALLOWED, HTTPStatus.NOT_IMPLEMENTED})
+
+
+def _require_model_answer(response: httpx2.Response) -> dict[str, Any]:
+    """The JSON object a models endpoint answered; raises _ProbeFailedError for anything else."""
+    if response.status_code in {HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN}:
+        message = f"API key rejected ({response.status_code})"
+        raise _ProbeFailedError(message)
+    if response.status_code != HTTPStatus.OK:
+        raise _unexpected_status(response.status_code)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        message = "response is not model metadata"
+        raise _ProbeFailedError(message)
+    return payload
 
 
 class HealthChecker:
@@ -78,11 +102,14 @@ class HealthChecker:
         }
 
     def _dependencies(self) -> dict[str, bool]:
-        """Every dependency that can appear in the report, and whether this deployment uses it."""
+        """Every dependency that can appear in the report, and whether this deployment uses it.
+
+        The LLM's is named after the configured provider; no other provider has one.
+        """
         return {
             IKG: True,
             INTROSPECTION: True,
-            GEMINI: self._settings.llm_provider == "gemini",
+            self._settings.llm_provider: True,
             AUDIT_WEBHOOK: self._settings.audit_delivery == "webhook",
             AUDIT_FILE: self._settings.audit_delivery == "file",
             REDIS: self._settings.cache_backend == "redis",
@@ -97,7 +124,9 @@ class HealthChecker:
         probes: dict[str, Callable[[], Awaitable[None]]] = {
             IKG: self._probe_ikg,
             INTROSPECTION: self._probe_introspection,
-            GEMINI: self._probe_gemini,
+            self._settings.llm_provider: (
+                self._probe_gemini if self._settings.llm_adapter == "gemini" else self._probe_openai_compatible
+            ),
             AUDIT_WEBHOOK: self._probe_audit_webhook,
             AUDIT_FILE: self._probe_audit_file,
             REDIS: self._probe_redis,
@@ -112,6 +141,9 @@ class HealthChecker:
         try:
             async with asyncio.timeout(self._settings.health_check_timeout_seconds):
                 await probe()
+        except _ProbeInconclusiveError as exc:
+            logger.info("Startup health probe of %s is inconclusive: %s", name, exc)
+            return
         except _ProbeFailedError as exc:
             failure = str(exc)
         except TimeoutError:
@@ -187,6 +219,31 @@ class HealthChecker:
             raise _ProbeFailedError(message)
         if response.status_code != HTTPStatus.OK:
             raise _unexpected_status(response.status_code)
+
+    async def _probe_openai_compatible(self) -> None:
+        """The configured OpenAI-compatible endpoint accepts our API key and knows the configured model.
+
+        Reads model metadata - no generation, so no tokens are spent. An endpoint that can't read one
+        model is asked for its list; one that serves neither leaves the state to the first real call.
+        """
+        settings = self._settings
+        api_key = settings.llm_api_key
+        models_url = f"{str(settings.llm_base_url).rstrip('/')}/models"
+        headers = {"Authorization": f"Bearer {api_key.get_secret_value()}"} if api_key else {}
+        async with httpx2.AsyncClient(timeout=settings.health_check_timeout_seconds, headers=headers) as client:
+            response = await client.get(f"{models_url}/{quote(settings.llm_model, safe='')}")
+            if response.status_code not in _NO_SUCH_ROUTE_OR_MODEL:
+                _require_model_answer(response)
+                return
+            response = await client.get(models_url)
+        if response.status_code in _NO_SUCH_ROUTE_OR_MODEL:
+            message = f"no model metadata (status {response.status_code})"
+            raise _ProbeInconclusiveError(message)
+        models = _require_model_answer(response).get("data")
+        listed = {model.get("id") for model in models if isinstance(model, dict)} if isinstance(models, list) else set()
+        if settings.llm_model not in listed:
+            message = f"model {settings.llm_model!r} not found"
+            raise _ProbeFailedError(message)
 
     async def _probe_audit_webhook(self) -> None:
         """The audit receiver answers at all - delivery of a real record is not simulated."""

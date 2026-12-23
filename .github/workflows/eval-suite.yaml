@@ -34,6 +34,14 @@ on: # yamllint disable-line rule:truthy
       - uv.lock
       - evals/**
       - .github/workflows/eval-suite.yaml
+  # A manual run can evaluate any other provider, and a subset of the fixtures to spend fewer tokens.
+  # It is configured with repository variables (Settings > Secrets and variables > Actions >
+  # Variables), since workflow_dispatch inputs are not allowed here. EVAL_LLM_BASE_URL selects the
+  # provider's OpenAI-compatible endpoint; EVAL_LLM_PROVIDER, EVAL_LLM_MODEL, EVAL_LLM_API,
+  # EVAL_LLM_RESPONSE_FORMAT and EVAL_LLM_EXTRA_BODY are the service's LLM_* settings (README.md,
+  # "Using another LLM provider"), and the EVAL_LLM_API_KEY secret is its key. EVAL_ONLY is a glob of
+  # fixture ids, e.g. single_intent_test_1. Pull requests and pushes ignore all of them: they always
+  # run the whole suite against Gemini.
   workflow_dispatch: {}
 
 concurrency:
@@ -103,6 +111,8 @@ jobs:
 
     env:
       PYTHONUNBUFFERED: 1
+      # Blank: Gemini. The LLM_* settings below are passed only next to it.
+      EVAL_LLM_BASE_URL: ${{ github.event_name == 'workflow_dispatch' && vars.EVAL_LLM_BASE_URL || '' }}
 
     steps:
       - name: actions/checkout
@@ -119,11 +129,16 @@ jobs:
         # and with a clear message, when uv.lock no longer matches pyproject.toml.
         run: make install_dev
 
-      - name: Check the Gemini API key is available
+      - name: Check the provider's API key is available
         env:
           GEMINI_API_KEY: ${{ secrets.INTENT_AGENT_GEMINI_API_KEY }}
+          LLM_API_KEY: ${{ env.EVAL_LLM_BASE_URL != '' && secrets.EVAL_LLM_API_KEY || '' }}
         run: |
-          if [ -z "$GEMINI_API_KEY" ]; then
+          if [ -n "$EVAL_LLM_BASE_URL" ]; then
+            if [ -z "$LLM_API_KEY" ]; then
+              echo "::warning::EVAL_LLM_API_KEY secret is not set - calling $EVAL_LLM_BASE_URL without a key"
+            fi
+          elif [ -z "$GEMINI_API_KEY" ]; then
             echo "::error::INTENT_AGENT_GEMINI_API_KEY secret is not set - the eval suite needs a real Gemini key"
             exit 1
           fi
@@ -132,6 +147,15 @@ jobs:
         id: evals
         env:
           GEMINI_API_KEY: ${{ secrets.INTENT_AGENT_GEMINI_API_KEY }}
+          # Settings ignores the blank values.
+          LLM_BASE_URL: ${{ env.EVAL_LLM_BASE_URL }}
+          LLM_API_KEY: ${{ env.EVAL_LLM_BASE_URL != '' && secrets.EVAL_LLM_API_KEY || '' }}
+          LLM_PROVIDER: ${{ env.EVAL_LLM_BASE_URL != '' && vars.EVAL_LLM_PROVIDER || '' }}
+          LLM_MODEL: ${{ env.EVAL_LLM_BASE_URL != '' && vars.EVAL_LLM_MODEL || '' }}
+          LLM_API: ${{ env.EVAL_LLM_BASE_URL != '' && vars.EVAL_LLM_API || '' }}
+          LLM_RESPONSE_FORMAT: ${{ env.EVAL_LLM_BASE_URL != '' && vars.EVAL_LLM_RESPONSE_FORMAT || '' }}
+          LLM_EXTRA_BODY: ${{ env.EVAL_LLM_BASE_URL != '' && vars.EVAL_LLM_EXTRA_BODY || '' }}
+          EVAL_ONLY: ${{ github.event_name == 'workflow_dispatch' && vars.EVAL_ONLY || '' }}
           # Settings needs these to construct; the suite serves fixture schemas in-process and
           # never introspects a token or writes an audit record, so placeholders are enough.
           INDYKITE_BASE_URL: https://ikg.invalid
@@ -144,7 +168,15 @@ jobs:
           AUDIT_FILE_FORMAT: json
           AUDIT_FILE_ROTATION_STRATEGY: time
         # The same command as a local run, reports included (Makefile: EVAL_REPORT_DIR, EVAL_CONCURRENCY).
-        run: make evals
+        # A manual run of a subset calls the suite directly, since `make evals` takes no fixture filter.
+        run: |
+          if [ -z "$EVAL_ONLY" ]; then
+            make evals
+          else
+            mkdir -p tmp/evals
+            uv run --locked python -m evals --only "$EVAL_ONLY" \
+              --markdown tmp/evals/report.md --json tmp/evals/report.json
+          fi
 
       # The two steps below must also run when `make evals` failed, which is the normal way a gate
       # regression arrives: that is what the report is needed for. They are skipped on a cancelled

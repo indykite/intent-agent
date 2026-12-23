@@ -22,11 +22,12 @@ Source = Literal["startup", "traffic"]
 
 IKG = "ikg"
 INTROSPECTION = "token_introspection"
-GEMINI = "gemini"
 AUDIT_WEBHOOK = "audit_webhook"
 AUDIT_FILE = "audit_file"
 REDIS = "redis"
 SCHEMA = "schema"
+# The LLM is recorded under the configured LLM_PROVIDER, which therefore can't be one of these.
+RESERVED_NAMES = frozenset({IKG, INTROSPECTION, AUDIT_WEBHOOK, AUDIT_FILE, REDIS, SCHEMA})
 
 # Per thread/task, so a request served while startup work runs elsewhere still records `traffic`.
 _current_source: ContextVar[Source] = ContextVar("dependency_source", default="traffic")
