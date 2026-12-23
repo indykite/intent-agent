@@ -25,10 +25,10 @@ jobs:
     runs-on: ubuntu-slim
     steps:
       - name: actions/checkout
-        uses: indykite/.github/.github/actions/git-checkout@c0babc0a21b7127eacf2e02a3b78ff8027c5e4bc # master
+        uses: indykite/.github/.github/actions/git-checkout@6ef3283bd5325efd962e9ddd3788547d4fa70af3 # master
 
       - name: Comment Artifact URL on PR
-        uses: indykite/.github/.github/actions/artifact-to-comment@c0babc0a21b7127eacf2e02a3b78ff8027c5e4bc # master
+        uses: indykite/.github/.github/actions/artifact-to-comment@6ef3283bd5325efd962e9ddd3788547d4fa70af3 # master
         with:
           artifact-name: code-coverage
           artifact-title: Code Coverage
