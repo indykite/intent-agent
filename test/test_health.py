@@ -99,12 +99,23 @@ def test_latest_call_wins(settings):
     assert "detail" not in checker.report()["checks"][GEMINI]
 
 
-def test_gemini_check_is_disabled_and_never_probed_under_another_provider(mocker, baseline_env, monkeypatch):
+@pytest.mark.parametrize(
+    "provider_env",
+    [
+        pytest.param(
+            {"LLM_PROVIDER": "openai", "OPENAI_API_KEY": "openai-test-key", "OPENAI_MODEL": "openai-test-model"},
+            id="openai",
+        ),
+        pytest.param({"LLM_PROVIDER": "ollama", "OLLAMA_MODEL": "qwen3:latest"}, id="ollama"),
+    ],
+)
+def test_gemini_check_is_disabled_and_never_probed_under_another_provider(
+    mocker, baseline_env, monkeypatch, provider_env
+):
     baseline_env()
     monkeypatch.delenv("GEMINI_API_KEY")
-    monkeypatch.setenv("LLM_PROVIDER", "openai")
-    monkeypatch.setenv("OPENAI_API_KEY", "openai-test-key")
-    monkeypatch.setenv("OPENAI_MODEL", "openai-test-model")
+    for name, value in provider_env.items():
+        monkeypatch.setenv(name, value)
     requested_hosts = []
     _route(mocker, lambda request: requested_hosts.append(request.url.host) or _all_ok(request))
     status = DependencyStatus()

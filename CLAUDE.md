@@ -170,14 +170,14 @@ These modules carry whole service:
 
 - **`config.py`** — `Settings(BaseSettings)` single source of runtime config, loaded from
   environment or `.env`. The configured `llm_provider`'s API key (`gemini_api_key`, or
-  `openai_api_key` plus `openai_model`, which has no default) is required, so constructing `Settings()` fails fast (`pydantic.ValidationError`) if missing — startup gate,
+  `openai_api_key` plus `openai_model`, which has no default, or `ollama_model`, which has no default and needs no key) is required, so constructing `Settings()` fails fast (`pydantic.ValidationError`) if missing — startup gate,
   not runtime check. New config =
   typed field here; don't reach for `os.getenv` elsewhere.
 - **`agent.py`** — the extraction pipeline: `IntentAgent` class (owns LLM, discovered skills,
   schema cache, tool bindings, tool-call loop, validation retries), plus the `RequestSubject` it
   takes and the `ExtractionResult` it returns. Delegates skill discovery to `skills.py`, schema
   fetch/cache to `schema.py`'s `SchemaClient`. Knows nothing of A2A transport or auditing.
-- **`llm.py`** — the LLM provider seam (`LLM_PROVIDER`: `gemini`, the default, or `openai`):
+- **`llm.py`** — the LLM provider seam (`LLM_PROVIDER`: `gemini`, the default, `openai` or `ollama`):
   `build_chat_model(settings)` builds the provider's chat model, `bind_structured_output` binds a
   request's tools and structured-output schema the way it expects, `is_timeout` and
   `without_provider_text` classify its errors for `agent._invoke_llm` (a client timeout becomes
@@ -185,7 +185,12 @@ These modules carry whole service:
   only, because its text quotes part of the API key and the executor returns an error's text).
   OpenAI specifics: non-strict response schema (strict can't express the free-form
   `context.parameters`/`qualifiers`), strict tools, no temperature, no client retries.
-  `/health` has no OpenAI check yet; the `gemini` check is `disabled` under another provider.
+  Ollama specifics: the structured-output `format` is bound only once `activate_skill` has been answered
+  (`_skill_delivered`) or when the model calls no tool - Ollama applies a format from the first token, so
+  bound from the start the model could never call a tool; an Ollama server error is redacted to class and
+  status like OpenAI's. `OLLAMA_NUM_CTX` is optional: an old server defaults to a 4096-token window that
+  cuts this prompt.
+  `/health` has no OpenAI or Ollama check yet; the `gemini` check is `disabled` under another provider.
   A new provider is an entry in `_PROVIDERS` plus its key/model fields in `config.py`
   (`_require_llm_provider_api_key`, `Settings.llm_model`) - not a change to `agent.py`.
 - **`executor.py`** — the A2A leg: `IntentExecutor` reads `subject_type`/`subject_id` off the
