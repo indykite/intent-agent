@@ -67,11 +67,33 @@ def _bind_openai(llm: BaseChatModel, tools: Sequence[StructuredTool], response_s
     return llm.bind_tools(tools, strict=True, response_format=response_format)
 
 
+class _ChatOllamaNamingToolResults(ChatOllama):
+    """ChatOllama that names each tool result after the tool call it answers.
+
+    Ollama identifies a tool result by `tool_name`; langchain-ollama sends only `tool_call_id`, which
+    the ollama client drops, and a model whose template needs one or the other (muse-glimmer) then
+    fails the call with a 500.
+    """
+
+    def _convert_messages_to_ollama_messages(self, messages: list[BaseMessage]) -> Sequence[Any]:
+        converted = super()._convert_messages_to_ollama_messages(messages)
+        names = {
+            call["id"]: call["name"]
+            for message in messages
+            if isinstance(message, AIMessage)
+            for call in message.tool_calls
+        }
+        for message in converted:
+            if message.get("role") == "tool" and message.get("tool_call_id") in names:
+                message["tool_name"] = names[message["tool_call_id"]]
+        return converted
+
+
 def _build_ollama(settings: Settings) -> BaseChatModel:
     # The server is not contacted until the first call: the model isn't validated at startup.
     # No client timeout or retries: LLM_TIMEOUT_SECONDS bounds the call (its 3 s default is far
     # too short for a local model, so it has to be raised).
-    return ChatOllama(
+    return _ChatOllamaNamingToolResults(
         model=settings.ollama_model,
         base_url=str(settings.ollama_base_url) if settings.ollama_base_url else None,
         num_ctx=settings.ollama_num_ctx,

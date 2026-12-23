@@ -7,6 +7,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_ollama import ChatOllama
 from langchain_openai import ChatOpenAI
+from ollama import Message as OllamaMessage
 from ollama import ResponseError as OllamaResponseError
 from openai import APITimeoutError, RateLimitError
 
@@ -145,6 +146,25 @@ def test_build_chat_model_builds_the_configured_ollama_model(baseline_env, monke
 
     assert isinstance(model, ChatOllama)
     assert (model.model, model.base_url, model.num_ctx, model.temperature) == ("qwen3:latest", base_url, num_ctx, 0)
+
+
+def test_ollama_tool_results_reach_the_client_named_after_their_tool_call(baseline_env, monkeypatch):
+    model = llm.build_chat_model(_ollama_settings(baseline_env, monkeypatch))
+    messages = [
+        HumanMessage("prompt"),
+        AIMessage(content="", tool_calls=[{"name": "activate_skill", "args": {}, "id": "call-1"}]),
+        ToolMessage(content="skill", tool_call_id="call-1"),
+        ToolMessage(content="orphan", tool_call_id="call-unknown"),
+    ]
+
+    sent = [OllamaMessage.model_validate(m) for m in model._convert_messages_to_ollama_messages(messages)]
+
+    assert [(m.role, m.tool_name) for m in sent] == [
+        ("user", None),
+        ("assistant", None),
+        ("tool", "activate_skill"),
+        ("tool", None),
+    ]
 
 
 def test_building_the_ollama_model_does_not_contact_the_server(baseline_env, monkeypatch, mocker):
