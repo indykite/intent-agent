@@ -22,6 +22,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 _Port = Annotated[int, Field(ge=1, le=65535)]
 _LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"]
 LlmProvider = Literal["gemini", "openai", "ollama"]
+OllamaThink = Literal["false", "true", "low", "medium", "high", "xhigh", "max"]
 # The name OpenAI requires on a JSON-schema response format. The model sees it: not a setting.
 OPENAI_RESPONSE_FORMAT_NAME = "intent_extraction"
 _AuditDelivery = Literal["file", "webhook"]
@@ -67,6 +68,9 @@ class Settings(BaseSettings):
     # Context window in tokens; unset leaves the server's default. A server that defaults to a small
     # window (4096 on older ones) silently drops the start of a prompt this long.
     ollama_num_ctx: PositiveInt | None = None
+    # How hard a thinking model reasons before answering; unset leaves the model's default, which can be
+    # its highest level and so too slow for LLM_TIMEOUT_SECONDS. `false` turns thinking off.
+    ollama_think: OllamaThink | None = None
     # Bounds concurrent schema/policy fetches, not request concurrency.
     fetch_executor_max_workers: PositiveInt = 8
     tool_call_max_iterations: PositiveInt = 5

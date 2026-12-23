@@ -148,6 +148,23 @@ def test_build_chat_model_builds_the_configured_ollama_model(baseline_env, monke
     assert (model.model, model.base_url, model.num_ctx, model.temperature) == ("qwen3:latest", base_url, num_ctx, 0)
 
 
+@pytest.mark.parametrize(
+    ("think", "reasoning"),
+    [
+        pytest.param(None, None, id="unset-keeps-the-model-default"),
+        pytest.param("false", False, id="off"),
+        pytest.param("true", True, id="on"),
+        pytest.param("low", "low", id="level"),
+    ],
+)
+def test_ollama_think_reaches_the_model_as_ollama_expects_it(baseline_env, monkeypatch, think, reasoning):
+    env = {} if think is None else {"OLLAMA_THINK": think}
+
+    model = llm.build_chat_model(_ollama_settings(baseline_env, monkeypatch, **env))
+
+    assert model.reasoning == reasoning
+
+
 def test_ollama_tool_results_reach_the_client_named_after_their_tool_call(baseline_env, monkeypatch):
     model = llm.build_chat_model(_ollama_settings(baseline_env, monkeypatch))
     messages = [

@@ -134,6 +134,7 @@ Commonly tuned optional settings:
 | `OPENAI_BASE_URL` | unset (`https://api.openai.com/v1`) | An OpenAI-compatible endpoint (a proxy or gateway) to call instead. Include the version path (`https://llm-proxy.example.com/v1`): the client appends `/chat/completions` or `/responses` directly to it. Azure OpenAI is not supported |
 | `OLLAMA_BASE_URL` | unset (`OLLAMA_HOST`, else `http://localhost:11434`) | The Ollama server to call. From a container, `http://host.docker.internal:11434` reaches one on the host (Docker Desktop) |
 | `OLLAMA_NUM_CTX` | unset (the server's default) | Ollama context window in tokens. A server that defaults to 4096 silently cuts the start of this agent's prompt, which reaches about ten thousand tokens; set 16384 or more there |
+| `OLLAMA_THINK` | unset (the model's default) | How hard a thinking model reasons before answering: `false` (off), `true`, `low`, `medium`, `high`, `xhigh` or `max`. A model's default can be its highest level, many times slower: a call that takes seconds at `low` can take over a minute |
 | `LLM_TIMEOUT_SECONDS`, `REQUEST_TIMEOUT_SECONDS` | `3.0`, `10.0` | Per LLM call, and for the whole request |
 | `HEALTH_CHECK_TIMEOUT_SECONDS` | `3.0` | Bound on each startup probe that seeds `/health` |
 | `VALIDATION_MAX_RETRIES` | `1` | Extra attempts after an off-schema answer (`0` disables) |
@@ -162,7 +163,7 @@ required; the others are ignored.
 | --- | --- | --- | --- |
 | `gemini` (default) | Google Gemini | `GEMINI_API_KEY` | `GEMINI_MODEL` |
 | `openai` | OpenAI, or an OpenAI-compatible endpoint | `OPENAI_API_KEY`, `OPENAI_MODEL` | `OPENAI_BASE_URL` |
-| `ollama` | A local [Ollama](https://ollama.com) server | `OLLAMA_MODEL` (no API key) | `OLLAMA_BASE_URL`, `OLLAMA_NUM_CTX` |
+| `ollama` | A local [Ollama](https://ollama.com) server | `OLLAMA_MODEL` (no API key) | `OLLAMA_BASE_URL`, `OLLAMA_NUM_CTX`, `OLLAMA_THINK` |
 
 Gemini is the provider the golden eval suite is tuned and gated against. A local Ollama model suits
 development and offline use, but is slower and less accurate: raise `LLM_TIMEOUT_SECONDS` and

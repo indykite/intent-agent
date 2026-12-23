@@ -89,6 +89,10 @@ class _ChatOllamaNamingToolResults(ChatOllama):
         return converted
 
 
+# OLLAMA_THINK's on/off values as the booleans Ollama expects; a level is sent as it is.
+_OLLAMA_THINK: dict[str | None, bool] = {"false": False, "true": True}
+
+
 def _build_ollama(settings: Settings) -> BaseChatModel:
     # The server is not contacted until the first call: the model isn't validated at startup.
     # No client timeout or retries: LLM_TIMEOUT_SECONDS bounds the call (its 3 s default is far
@@ -97,6 +101,7 @@ def _build_ollama(settings: Settings) -> BaseChatModel:
         model=settings.ollama_model,
         base_url=str(settings.ollama_base_url) if settings.ollama_base_url else None,
         num_ctx=settings.ollama_num_ctx,
+        reasoning=_OLLAMA_THINK.get(settings.ollama_think, settings.ollama_think),
         temperature=0,
     )
 

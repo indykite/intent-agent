@@ -510,18 +510,20 @@ def test_ollama_provider_needs_no_api_key(monkeypatch):
     settings = Settings(_env_file=None)
 
     assert (settings.llm_provider, settings.llm_model) == ("ollama", "qwen3:latest")
-    assert (settings.ollama_base_url, settings.ollama_num_ctx) == (None, None)
+    assert (settings.ollama_base_url, settings.ollama_num_ctx, settings.ollama_think) == (None, None, None)
 
 
 def test_ollama_settings_are_read(monkeypatch):
     _set_ollama_env(monkeypatch)
     monkeypatch.setenv("OLLAMA_BASE_URL", "http://host.docker.internal:11434")
     monkeypatch.setenv("OLLAMA_NUM_CTX", "16384")
+    monkeypatch.setenv("OLLAMA_THINK", "low")
 
     settings = Settings(_env_file=None)
 
     assert str(settings.ollama_base_url) == "http://host.docker.internal:11434/"
     assert settings.ollama_num_ctx == 16384  # noqa: PLR2004 - the value set above
+    assert settings.ollama_think == "low"
 
 
 def test_gemini_provider_ignores_the_ollama_settings(monkeypatch):
@@ -540,6 +542,7 @@ def test_gemini_provider_ignores_the_ollama_settings(monkeypatch):
         pytest.param("OLLAMA_BASE_URL", "ftp://ollama.example.com", "ollama_base_url", id="non_http_base_url"),
         pytest.param("OLLAMA_NUM_CTX", "0", "ollama_num_ctx", id="zero_num_ctx"),
         pytest.param("OLLAMA_NUM_CTX", "large", "ollama_num_ctx", id="non_numeric_num_ctx"),
+        pytest.param("OLLAMA_THINK", "extreme", "ollama_think", id="unknown_think_level"),
     ],
 )
 def test_rejects_invalid_ollama_setting(monkeypatch, env_var, value, message):
